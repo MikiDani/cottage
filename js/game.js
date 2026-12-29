@@ -1,0 +1,914 @@
+import * as THREE from 'three'
+import $ from 'jquery'
+import * as bootstrap from 'bootstrap'
+import 'bootstrap/dist/css/bootstrap.min.css'
+
+import Graphics from './game-graphics.js'
+import Loader from './loader.js'
+import Input from './input.js'
+import Menu from './menu.js'
+import Gameplay from './gameplay.js'
+import Inventory from './inventory.js'
+import Sound from './sound.js'
+
+export default class Game {
+  startGameInfoText
+  waitingGameInfoText
+  finishGameInfoText
+  constructor() {
+    this.loadingError = false
+    this.generalLoading = false
+    this.graphicsLoading = false
+    this.inputsLoading = false
+    this.soundsLoading = false
+    this.mapLoading = false
+
+    this.timers = {
+      timeouts: [],
+      intervals: []
+    }
+
+    // --- memory datas
+    this.config = {}
+    this.loadedTextures = {}
+    this.loadedSounds = []
+    this.objectsList = []
+    this.beingsList = []
+    this.heandsList = []
+
+    // --- map datas
+    this.loadedLights = []
+    this.loadedBeings = []
+    this.loadedObjects = []
+    this.loadedHeands = []
+    this.loadedMeshs = []
+    this.activePlayedSounds = []
+
+    // inventory datas
+    this.playerObjectsDefault = [62]
+    this.playerObjects = [...this.playerObjectsDefault]
+    this.playerProtectedObjects = [4, 5, 6, 7, 17, 23, 35]
+
+    this.$loading = {}
+    this.$menu = {}
+    this.$game = {}
+    this.$inventory = {}
+    this.currentState = 'menu'
+    this.play = true
+
+    this.move = {
+      active: true,
+      push: false,
+      key: '',
+      speed: 0,
+      add: 0.001,
+      max: 0.015,
+      sub: 0.9,
+      rotateDeg: 3,
+      cameraUp: {},
+      playerRotationY: {}
+    }
+
+    this.currentGravity = -0.05,
+    this.gravityValue = 0.05,
+    this.stepHeight = 0.2
+
+    this.mouseMaxPitchDefault = 80
+    this.mouseMinPitchDefault = -80
+
+    this.playerMouse = {
+      mode: null,    // use, view
+      selectedObject: null,
+      selectedHeand: '',
+      mouseMaxPitch: 80,
+      mouseMinPitch: -60,
+      knife: false,
+      lamp: false,
+      cigarette: false,
+    }
+
+    this.autoMovePlayerData = {
+      mode: null,
+      weapon: null,
+    }
+
+    // ---
+    this.boundingBoxes = []
+    this.playerBoundingBox = new THREE.Vector3(0.4, 0.6, 0.4)
+    this.playerYModify = -0.02
+
+    this.init()
+  }
+
+  async init() {
+    await this.buildHtmlElements()
+
+    this.graphics = new Graphics(this)
+
+    // CHECK SCREEN RESOLUTION
+    if (window.screen.width < 1366) {
+      this.loadingError = true
+      this.play = false
+      this.currentState = 'loading'
+
+      $("#console-button1").hide()
+      $("#console-reset").hide()
+      $("#loading-text").removeClass('text-green').addClass('text-center').html('<span class="text-error">This is a desktop game.</span><br><span class="text-ok">A minimum screen resolution of 1366 × 768 px, a keyboard and a mouse are required to play.</span>')
+
+      return;
+    }
+
+    // CHECK GPU
+    if (!await this.graphics.init()) {
+      this.loadingError = true
+      this.play = false
+      this.currentState = 'loading'
+      $("#console-button1").hide(); $("#console-reset").hide();
+      $("#loading-text").removeClass('text-green').addClass('text-center').html('<span class="text-error">ERROR: GPU acceleration is required to run this game.</span><br><span class="text-ok">Please enable hardware acceleration in your browser settings, then restart the browser.</span>')
+
+      return;
+    }
+
+    this.loader = new Loader(this)
+    this.menu = new Menu(this)
+    this.inventory = new Inventory(this)
+    this.gameplay = new Gameplay(this)
+    this.input = new Input(this)
+    this.sound = new Sound(this)
+
+    this.playerMouse.mode = 'look'
+    this.input.setDefaultCursor()
+
+    $('#mouseorkey-selector').addClass('click-selector-pic')
+
+    if (!this.generalLoading) await this.loader.generalLoader(false)
+
+    if (this.loadingError) {
+      $("#loading-text").addClass('text-error').html('Load error!')
+      return;
+    }
+
+    if (!this.inputsLoading) await this.input.gameControls()
+
+    await this.loader.loadSavedgamesList('file')
+    await this.loader.loadSavedgamesList('local')
+
+    $("#loading-text").addClass('text-green').html('Load success!')
+
+    this.raycaster = new THREE.Raycaster()
+    this.mouse = new THREE.Vector2()
+
+    this.loop()
+  }
+
+  async loop(timestamp = 0) {
+    // FIRST LOAD OF MAP | MAPLOADED + ANIMATED START
+    if (this.currentState == 'game' && !this.mapLoading) {
+
+      this.$loading.show()
+
+      await this.loader.mapLoader(this.filename, this.ext) // LOADING MAP
+
+      this.gameplay.refreshHeandLights()
+      this.gameplay.warmupHeands()
+
+      if (!this.inventory.firstLoadedAllObjects) await this.inventory.firstLoadAllObjects()
+
+      this.showHideOptions('game')
+      $("#loading-console-last").html('&nbsp;')
+
+      // PLAY MUSIC
+      this.music = $("#music-button").prop("checked")
+      if (this.music) this.sound.play(400 /* game-music */, {volume: 0.5, loop: true})
+    }
+
+    // REAL LOOP
+    requestAnimationFrame((timestamp) => this.loop(timestamp))
+
+    if (!this.lastRenderTime) this.lastRenderTime = timestamp
+
+    let delta = timestamp - this.lastRenderTime
+
+    // --- MINIMUM FRAME LIMIT ---
+    switch (this.currentState) {
+      case 'menu':
+        this.menu.update(delta)
+        this.lastRenderTime = timestamp
+        break
+
+      case 'game':
+        if (delta >= this.renderInterval) {
+          const deltaTime = delta
+          this.lastRenderTime = timestamp - (delta % this.renderInterval)
+          if (this.mapLoading) await this.gameplay.update(deltaTime);
+        }
+        break
+
+      case 'inventory':
+        this.inventory.update(delta)
+        this.lastRenderTime = timestamp
+        break
+    }
+  }
+
+  mapVariableReset() {
+    this.map = null
+    this.map = {
+      map_filename: '',
+      map_ext: '',
+      data: {},
+      structure: {},
+      actions: [],
+      actionelements: [],
+      objects: [],
+      lights: [],
+      player: { /* config.json */ }
+    }
+
+    return this.map;
+  }
+
+  deepCopy(data, allVisible = false) {
+    if (Array.isArray(data)) {
+      return data.map(item => this.deepCopy(item, allVisible));
+    }
+    if (data !== null && typeof data == 'object') {
+      if (Array.isArray(data)) {
+        return data.map(item => this.deepCopy(item, allVisible))
+      }
+      let copy = {};
+      for (let key in data) {
+        if (data.hasOwnProperty(key)) {
+          copy[key] = (key == 'visible' && allVisible == true) ? 1 : this.deepCopy(data[key], allVisible);
+        }
+      }
+      return copy;
+    }
+    return data;
+  }
+
+  findMeshById(data, meshId) {
+    if (!Array.isArray(data)) return null;
+
+    for (let mesh of data) {
+      if (!mesh || typeof mesh !== "object") continue;
+
+      if (mesh.id == meshId) {
+        return mesh;
+      }
+      // find child
+      if (mesh.child && mesh.child.length > 0) {
+        let found = this.findMeshById(mesh.child, meshId);
+        if (found) {
+          return found;
+        }
+      }
+    }
+    return null;
+  }
+
+  getBeingOptionsInfo(being) {
+    const beingoptions = this.config?.beingoptions ?? {}
+
+    const nameKey = being?.name ?? null
+    const filenameKey = being?.filename ?? null
+
+    const optionsByFilename = filenameKey ? beingoptions[filenameKey] : null
+    const optionsByName = nameKey ? beingoptions[nameKey] : null
+
+    const options = {
+      ...(optionsByFilename ?? {}),
+      ...(optionsByName ?? {})
+    }
+
+    let selectedBy = 'none'
+    let selectedName = null
+
+    if (optionsByName) {
+      selectedBy = 'being.name'
+      selectedName = nameKey
+    } else if (optionsByFilename) {
+      selectedBy = 'being.filename'
+      selectedName = filenameKey
+    }
+
+    return {
+      options,
+      selectedBy,
+      selectedName,
+      nameKey,
+      filenameKey,
+      hasNameConfig: !!optionsByName,
+      hasFilenameConfig: !!optionsByFilename
+    };
+  }
+
+  getBeingOptions(being) {
+    const info = this.getBeingOptionsInfo(being)
+    return info.options;
+  }
+
+  showHideOptions(windowName) {
+    const windows = { 'loading': this.$loading, 'menu': this.$menu, 'game': this.$game, 'inventory': this.$inventory }
+
+    if (this.input && windowName != 'game') {
+      if (document.pointerLockElement === this.canvas) document.exitPointerLock()
+      this.isPointerLocked = false
+      this.input.setDefaultCursor()
+      $('#mouseorkey-selector').removeClass('mouse-selector-pic').addClass('key-selector-pic')
+    }
+
+    for (const [name, window] of Object.entries(windows)) {
+      if (name == windowName) window.show()
+      else window.hide()
+    }
+
+    if (this.input && windowName == 'game' && document.pointerLockElement !== this.canvas) {
+      this.input.getActualCursor()
+    }
+  }
+
+  addConsoleRow(text, element, uppercase = false, color) {
+    color = color ? 'text-ok' : 'text-error';
+    // ALL LINE
+    $("#loading-console").append(`<${element} class="${color}">${uppercase ? text.toUpperCase() : text}</${element}>`).scrollTop($("#loading-console")[0].scrollHeight);
+    // LAST LINE
+    $("#loading-console-last").html('').append(`<${element} class="${color}">${uppercase ? text.toUpperCase() : text}</${element}>`)
+  }
+
+  async buildHtmlElements() {
+    await document.fonts.ready
+    $('body').html('')
+    this.$loading = $(`<div id="loading-container" class="text-white">
+        <div class="full-size d-flex flex-column justify-content-center align-items-center">
+          <div id="console-container" class="d-flex flex-column justify-content-center align-items-center bg-dark w-50">
+            <div id="loading-text">Loading...</div>
+            <div id="loading-console" style="display:none;"></div>
+            <div id="loading-console-last"></div>
+            <div id="console-reset">RESET</div>
+            <div id="console-button1" data-state="0">ALL LINES</div>
+            </div>
+          </div>
+      </div>`)
+
+    this.$game = $(`
+      <div id="game-container" style="display:none;">
+        <div id="game-blood"></div>
+        <div id="game-black-screen" style="display:none;"></div>
+        <canvas id="game-canvas"></canvas>
+        <div id="cursor-text-box" style="display:none;"></div>
+        <div id="text-box-container">
+          <div id="text-box" style="display:none;">
+            <button id="text-box-close-button"></button>
+            <div id="text-box-text"></div>
+          </div>
+        </div>
+        <div id="oil-container" style="display:none;">
+          <div class="oil"></div>
+        </div>
+        <div id="energy-container">
+          <div class="energy"></div>
+        </div>
+        <div id="weapon0-selector"></div>
+        <div id="weapon1-selector" style="display:none;"></div>
+        <div id="weapon2-selector" style="display:none;"></div>
+        <div id="weapon3-selector" style="display:none;"></div>
+        <div id="inventory-selector"></div>
+        <div id="use-selector"></div>
+        <div id="look-selector"></div>
+        <div id="mouseorkey-selector" class="mouseorkey-preload"></div>
+      </div>
+      <div class="delta-time-game text-white"></div>`)
+
+    this.$inventory = $(`
+      <div id="inventory-container">
+        <div id="inventory-exit">
+          <div class="inventory-close-button"></div>
+        </div>
+        <div id="cottage-logo"></div>
+        <canvas id="inventory-3d-canvas"></canvas>
+        <div id="object-text-container">
+          Nisi similique perferendis et, recusandae suscipit molestiae eos fuga iste hic, temporibus est vero soluta quo voluptates blanditiis ab. Eius, qui? Harum ea similique enim illum odio saepe nobis repudiandae! Nisi similique perferendis et.
+        </div>
+        <div id="inventory-item-text-container">
+          <div class="item-text-container"></div>
+          <div class="item-text-container"></div>
+          <div class="item-text-container"></div>
+          <div class="item-text-container"></div>
+          <div class="item-text-container"></div>
+          <div class="item-text-container"></div>
+          <div class="item-text-container"></div>
+        </div>
+        <div id="arrow-up"></div>
+        <div id="arrow-down"></div>
+        <div id="inventory-selected-item-container">
+          <div id="object-use" data-mode="use" class="item-selected-text-container">USE OBJECT</div>
+          <div id="object-eat" data-mode="eat" class="item-selected-text-container">CONSUME ITEM</div>
+          <div id="object-read" data-mode="read" class="item-selected-text-container">READ CONTENT</div>
+        </div>
+
+        <div id="note-container" style="display:none;">
+          <div id="note-background">
+            <div id="note-content">
+              <span class="note-title"></span><br><br>
+              <span class="note-text"></span>
+            </div>
+            <div id="note-arrow-left"></div>
+            <div id="note-arrow-right"></div>
+            <button class="note-close-button"></button>
+          </div>
+        </div>
+
+        <div id="book-container" style="display:none;">
+          <div id="book-background">
+            <div id="book-content-1">
+              <span class="book-title-1"></span><br><br>
+              <span class="book-text-1"></span>
+            </div>
+            <div id="book-content-2">
+              <span class="book-title-2"></span><br><br>
+              <span class="book-text-2"></span>
+            </div>
+            <div id="book-arrow-left"></div>
+            <div id="book-arrow-right"></div>
+            <button class="book-close-button"></button>
+          </div>
+        </div>
+      </div>`);
+
+    this.$inventory.hide();
+
+    $("body").append(this.$loading, this.$game, this.$inventory)
+
+    // RESET CONSOLE
+    $("#console-reset").on("click", () => {
+      $("#loading-console, #loading-console-last").empty()
+    })
+
+    // CONSOLE ONE LINE / ALL LINES
+    $("#console-button1").on("click", function () {
+      const state = $(this).attr("data-state") == "0" ? "1" : "0"
+
+      $(this).attr("data-state", state)
+
+      if (state == "1") {
+        $("#loading-console").show()
+        $("#loading-console-last").hide()
+        $(this).text("ONE LINE")
+      } else {
+        $("#loading-console").hide()
+        $("#loading-console-last").show()
+        $(this).text("ALL LINES")
+      }
+    })
+  }
+
+  checkPlayerObject(objects = []) {
+    if (this.playerObjects) {
+      for (const objId of objects) {
+        if (!this.playerObjects.includes(objId)) return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  removeObjectOfMap(scene, threeObject) {
+    if (threeObject.helper) {
+      scene.remove(threeObject.helper)
+      threeObject.helper.geometry?.dispose?.()
+      threeObject.helper.material?.dispose?.()
+      threeObject.helper = null
+    }
+
+    if (threeObject._boundingBox) {
+      this.boundingBoxes = this.boundingBoxes.filter(box => box !== threeObject._boundingBox)
+      threeObject._boundingBox = null
+    }
+
+    if (threeObject.container && threeObject.container._boundingBox) {
+      this.boundingBoxes = this.boundingBoxes.filter(box => box !== threeObject.container._boundingBox)
+      threeObject.container._boundingBox = null
+    }
+
+    threeObject.traverse(obj => {
+      if (obj.geometry && obj.geometry.boundingBox) {
+        const childBox = obj.geometry.boundingBox.clone()
+
+        const pos = new THREE.Vector3()
+        obj.getWorldPosition(pos)
+
+        childBox.min.add(pos)
+        childBox.max.add(pos)
+
+        this.boundingBoxes = this.boundingBoxes.filter(box => !box.equals(childBox))
+      }
+    })
+
+    scene.remove(threeObject)
+
+    if (this.map?.actionelements) {
+      this.map.actionelements = this.map.actionelements.filter(
+        ([group, _]) => group !== threeObject
+      )
+    }
+
+    for (const [id, meshGroup] of Object.entries(this.loadedMeshs)) {
+      if (meshGroup === threeObject) {
+        delete this.loadedMeshs[id]
+        break
+      }
+    }
+
+    threeObject.traverse(obj => {
+      if (obj.geometry) obj.geometry.dispose()
+      if (obj.material) {
+        if (Array.isArray(obj.material)) {
+          obj.material.forEach(m => m.dispose())
+        } else {
+          obj.material.dispose()
+        }
+      }
+    })
+  }
+
+  deleteAllObjectInScene(scene) {
+    // TO COLLECT ALL MESH
+    if (scene.background) scene.background.dispose();
+    if (scene.environment) scene.environment.dispose();
+    scene.background = null; scene.environment = null;
+
+    const toRemove = []
+    scene.traverse(obj => {
+      if (obj.isMesh || obj.isGroup || obj.isLight || obj.isAudio || obj.isCamera ||
+          obj.isSprite || obj.isLine || obj.isPoints || obj.isHelper || obj.isBone || // isLine a helper
+          obj.isSkeletonHelper || obj.isAxesHelper || obj.isGridHelper) toRemove.push(obj);
+    })
+    // DELETE
+    for (const obj of toRemove) {
+      this.removeObjectOfMap(scene, obj)
+    }
+  }
+
+  removeBoundingBoxOfMap_old(mesh) {
+    if (mesh._boundingBox) {
+      this.boundingBoxes = this.boundingBoxes.filter(box => box !== mesh._boundingBox)
+      mesh._boundingBox = null
+    }
+
+    if (mesh.container && mesh.container._boundingBox) {
+      this.boundingBoxes = this.boundingBoxes.filter(box => box !== mesh.container._boundingBox)
+      mesh.container._boundingBox = null
+    }
+
+    this.boundingBoxes = this.boundingBoxes.filter(box => {
+      const testBox = new THREE.Box3().setFromObject(mesh)
+      return !box.equals(testBox)
+    })
+
+    mesh.traverse(obj => {
+      if (obj.geometry && obj.geometry.boundingBox) {
+        const childBox = obj.geometry.boundingBox.clone()
+        const pos = new THREE.Vector3()
+        obj.getWorldPosition(pos)
+        childBox.min.add(pos)
+        childBox.max.add(pos)
+
+        this.boundingBoxes = this.boundingBoxes.filter(box => !box.equals(childBox))
+      }
+    })
+  }
+
+  refreshBoundingBoxOfMap_old(mesh) {
+    const updatedBox = new THREE.Box3().setFromObject(mesh.container)
+    const index = this.boundingBoxes.findIndex(box => box === mesh._boundingBox)
+    if (index !== -1) this.boundingBoxes[index] = updatedBox;
+    else this.boundingBoxes.push(updatedBox);
+    mesh._boundingBox = updatedBox
+  }
+
+  refreshBoundingBoxOfMapContainer_old(mesh) {
+    if (!mesh.container) return
+
+    const updatedBox = new THREE.Box3().setFromObject(mesh.container)
+
+    // előző box kiszedése
+    if (mesh._boundingBox) {
+      this.boundingBoxes = this.boundingBoxes.filter(box => box !== mesh._boundingBox)
+    }
+
+    // új box berakása
+    this.boundingBoxes.push(updatedBox)
+
+    // mentés
+    mesh._boundingBox = updatedBox
+  }
+
+  //--
+
+  removeBoundingBoxOfMap(mesh) {
+    if (!mesh) return
+
+    const refs = []
+
+    if (mesh._boundingBox) refs.push(mesh._boundingBox)
+    if (Array.isArray(mesh._boundingBoxes)) refs.push(...mesh._boundingBoxes)
+    if (mesh.container?._boundingBox) refs.push(mesh.container._boundingBox)
+    if (Array.isArray(mesh.container?._boundingBoxes)) refs.push(...mesh.container._boundingBoxes)
+
+    if (refs.length) this.boundingBoxes = this.boundingBoxes.filter(box => !refs.includes(box))
+
+    mesh._boundingBox = null
+    mesh._boundingBoxes = []
+    mesh.box = null
+
+    if (mesh.container) {
+      mesh.container._boundingBox = null
+      mesh.container._boundingBoxes = []
+    }
+
+    const source = mesh.container ?? mesh
+    source.updateMatrixWorld(true)
+    mesh.updateMatrixWorld(true)
+
+    const objectBox = new THREE.Box3().setFromObject(source)
+    this.boundingBoxes = this.boundingBoxes.filter(box => !box.equals(objectBox))
+
+    const childBoxes = []
+
+    mesh.traverse(obj => {
+      if (!obj.geometry) return
+      obj.geometry.computeBoundingBox?.()
+      if (!obj.geometry.boundingBox) return
+
+      const childBox = obj.geometry.boundingBox.clone().applyMatrix4(obj.matrixWorld)
+      childBoxes.push(childBox)
+    })
+
+    if (childBoxes.length) {
+      this.boundingBoxes = this.boundingBoxes.filter(box => !childBoxes.some(childBox => childBox.equals(box)))
+    }
+  }
+
+  addBoundingBoxOfMap(mesh) {
+    if (!mesh) return null
+
+    const source = mesh.container ?? mesh
+    source.updateMatrixWorld(true)
+    mesh.updateMatrixWorld(true)
+
+    const updatedBox = new THREE.Box3().setFromObject(source)
+    if (updatedBox.isEmpty()) return null
+
+    if (mesh._boundingBox) {
+      const index = this.boundingBoxes.indexOf(mesh._boundingBox)
+      if (index !== -1) this.boundingBoxes[index] = updatedBox
+      else this.boundingBoxes.push(updatedBox)
+    } else {
+      this.removeBoundingBoxOfMap(mesh)
+      this.boundingBoxes.push(updatedBox)
+    }
+
+    mesh._boundingBox = updatedBox
+    mesh._boundingBoxes = [updatedBox]
+    mesh.box = updatedBox.clone()
+
+    return updatedBox
+  }
+
+  refreshBoundingBoxOfMap(mesh) {
+    return this.addBoundingBoxOfMap(mesh)
+  }
+
+  refreshBoundingBoxOfMapContainer(mesh) {
+    return this.addBoundingBoxOfMap(mesh)
+  }
+
+  setMeshBoundingBoxActive(mesh, active) {
+    if (!mesh) return false
+
+    mesh.pervious = !active
+
+    if (active) this.addBoundingBoxOfMap(mesh)
+    else this.removeBoundingBoxOfMap(mesh)
+
+    const mapData = Array.isArray(this.map?.data) ? this.map.data.find(row => Number(row.id) == Number(mesh.objId)) : null
+    if (mapData) mapData.pervious = !active
+
+    return true
+  }
+
+  //--
+
+  forceClearAllTimers() {
+    let highestTimeoutId = setTimeout(() => {}, 0)
+    let highestIntervalId = setInterval(() => {}, 0)
+    for (let i = 0; i <= highestTimeoutId; i++) clearTimeout(i);
+    for (let i = 0; i <= highestIntervalId; i++) clearInterval(i);
+    // RESET ANIM IMAGES INTERVALS
+    for (const texture of Object.values(this.loadedTextures)) {
+      if (texture.interval) delete texture.interval;
+    }
+    // RESTART MOUSE CHECK INTERVAL
+    this.input.checkLookingInterval()
+  }
+
+  boxFromDataRow(dataRow, ratio = 1) {
+    const box = new THREE.Box3()
+
+    dataRow.forEach(mesh => {
+      if (!mesh.tris) return
+
+      mesh.tris.forEach(tri => {
+        tri.p.forEach(pt => {
+          box.expandByPoint(new THREE.Vector3(
+            pt.x * ratio,
+            pt.y * ratio,
+            pt.z * ratio
+          ))
+        })
+      })
+    })
+
+    return box
+  }
+
+  async playStartupSoundsBeings(mesh) {
+    if (!mesh) return;
+    if (!this.config['autoplaysounds']) return;
+    if (!mesh.filename) return;
+
+    const soundData = this.config['autoplaysounds'][mesh.filename]
+    if (!soundData) return;
+
+    if (this.$loading?.is?.(':visible') || this.startGameInfoText || this.waitingGameInfoText) {
+      setTimeout(() => {
+        this.playStartupSoundsBeings(mesh)
+      }, soundData.startDelay ?? 500)
+      return;
+    }
+
+    mesh.updateMatrixWorld(true)
+
+    const box = new THREE.Box3().setFromObject(mesh)
+    const center = new THREE.Vector3()
+    box.getCenter(center)
+
+    await this.sound.play(soundData.soundid, { volume: soundData.volume }, soundData.loop, mesh).then(phantom => {
+      if (!phantom) return;
+
+      phantom.position.copy(center)
+      const audio = phantom.children[0]
+
+      if (audio) {
+        if (soundData.setRefDistance != null) audio.setRefDistance(soundData.setRefDistance)
+        if (soundData.setMaxDistance != null) audio.setMaxDistance(soundData.setMaxDistance)
+        if (soundData.setRolloffFactor != null) audio.setRolloffFactor(soundData.setRolloffFactor)
+      }
+
+      mesh.playSound = phantom
+      mesh.playSound.audio = audio
+
+    }).catch(err => console.warn("Sound play error:", err))
+  }
+
+  stopBeingSound(mesh) {
+    if (!mesh?.playSound) return;
+
+    const phantom = mesh.playSound
+    const audio = phantom.audio || phantom.children?.[0]
+
+    if (audio && audio.isPlaying) audio.stop()
+    if (phantom.parent) phantom.parent.remove(phantom)
+    if (audio) audio.disconnect()
+
+    mesh.playSound = null
+  }
+
+  restartBeingSound(mesh) {
+    this.stopBeingSound(mesh)
+    this.playStartupSoundsBeings(mesh)
+  }
+
+  beingActiveOptions(being, value) {
+    if (!being) return
+
+    if (value == true) {
+      being.visible = true
+      being.active = true
+      this.restartBeingSound(being)
+    } else {
+      being.visible = false
+      being.active = false
+      this.stopBeingSound(being)
+
+      // bounding box törlés
+      if (being.box) {
+        this.boundingBoxes = this.boundingBoxes.filter(box => box !== being.box)
+        being.box = null
+      }
+    }
+  }
+
+  oilModifyScreen(value = 0) {
+    this.map.player.oil += parseFloat(value)
+    this.map.player.oil = this.map.player.oil > 100 ? 100 : this.map.player.oil;
+
+    $("#oil-container .oil").css('width', `${this.map.player.oil}%`)
+  }
+
+  energyModifyScreen(value = 0) {
+    this.map.player.energy += parseFloat(value)
+    this.map.player.energy = this.map.player.energy > 100 ? 100 : this.map.player.energy;
+
+    $("#energy-container .energy").css('width', `${this.map.player.energy}%`)
+
+    if (value < 0 && this.map.player.energy <= 0 && !this.playerDead) this.playerDie();
+  }
+
+  playerDie() {
+    this.playerDead = true
+    this.playerDeathTime = Date.now()
+
+    this.playerMouse.selectedHeand = 0
+
+    // STOP PLAYER MOVE
+    this.move.active = false
+    this.move.speed = 0
+    this.move.push = false
+
+    if (this.keysPressed) this.keysPressed.clear()
+
+    // FIX CROUCH
+    this.input.forceCrouch()
+
+    // EXIT MOUSE LOCK
+    if (document.pointerLockElement) document.exitPointerLock()
+
+    // BLOOD
+    $("#game-blood").removeClass('play').addClass('die').show()
+
+    // DIE SOUND
+    this.sound.play(202, {volume: 1, loop: false})
+    this.sound.play(1000, {volume: 1, loop: false})
+
+    // HEAD TILT 45 DEG
+    this.camera.rotation.z = THREE.MathUtils.degToRad(75)
+  }
+
+  playerDeathReset() {
+    this.playerDead = false
+
+    // PLAYER MOVE
+    this.move.active = true
+    this.move.speed = 0
+    this.move.push = false
+
+    if (this.keysPressed) this.keysPressed.clear()
+
+    // CROUCH RESET
+    if (this.input.isCrouching) {
+      if (this.input.originalHeight !== null) this.playerBoundingBox.y = this.input.originalHeight
+
+      this.input.isCrouching = false
+      this.input.waitingStandUp = false
+      this.input.originalHeight = null
+
+      if (this.jumpState) this.jumpState.isLocked = false
+    }
+
+    // BLOOD RESET
+    $("#game-blood").removeClass('play die').hide()
+
+    // HEAD RESET
+    this.camera.rotation.z = 0
+  }
+
+  modifyPlayerEnergy(value) {
+    if (this.playerDead) return;
+
+    const now = performance.now()
+
+    if (now - this.map.player.nowtime < this.map.player.hitdelay) return;
+    this.map.player.nowtime = now
+
+    // ENERGY
+    this.energyModifyScreen(-value)
+
+    // SOUND
+    const r = Math.floor(Math.random() * 3)
+    this.sound.play(200 + r, {volume: 0.8, loop: false})
+
+    // CSS PLAY
+    const $blood = $("#game-blood")
+
+    $blood.off('animationend.blood').removeClass('play').show()
+    void $blood[0].offsetWidth
+
+    $blood.addClass('play').one('animationend.blood', () => {
+      if (!this.playerDead) $blood.removeClass('play').hide()
+    })
+  }
+}
+
+const game = new Game()

@@ -1,0 +1,125 @@
+import * as THREE from 'three';
+import $ from 'jquery';
+
+export default class Graphics {
+	constructor(game) {
+		this.game = game
+		this.scX
+		this.scY
+		this.distanceMode = 'best'
+	}
+
+	async init() {
+		this.game.canvas = document.getElementById('game-canvas')
+
+		try {
+			this.game.renderer = new THREE.WebGLRenderer({ canvas: this.game.canvas })
+		} catch (e) {
+			return false
+		}
+
+		if (!this.checkGPU()) {
+			this.game.renderer.dispose()
+			return false
+		}
+
+		this.game.renderer.domElement.style.imageRendering = 'pixelated'
+		this.game.renderer.setPixelRatio(1)
+		this.game.renderer.setClearColor(0x000000, 1)
+
+		this.game.scene = new THREE.Scene()
+		this.game.heandScene = new THREE.Scene()
+
+		this.reloadScreen()
+
+		this.game.graphicsLoading = true
+
+		return true
+	}
+
+	reloadScreen() {
+		$("#distance-mode-container").show()
+
+		this.game.targetFPS = 120
+		this.game.renderInterval = 1000 / this.game.targetFPS
+
+		this.scX = 1366
+		this.scY = 768
+
+		switch (this.distanceMode) {
+			case 'best': this.far = 14; break
+			case 'medium': this.far = 6; break
+			case 'low': this.far = 3; break
+			default: this.far = 14
+		}
+
+		this.game.camera = new THREE.PerspectiveCamera(60, this.scX / this.scY, 0.1, this.far)
+
+		this.game.canvas.style.width = '100vw'
+		this.game.canvas.style.height = '100vh'
+
+		this.game.renderer.setSize(this.scX, this.scY, false)
+		this.game.renderer.setPixelRatio(1)
+
+		const savePos = this.game.camera ? this.game.camera.position.clone() : null
+		const saveRot = this.game.camera ? this.game.camera.rotation.clone() : null
+
+		this.game.camera = new THREE.PerspectiveCamera(60, this.scX / this.scY, 0.1, this.far)
+
+		savePos ? this.game.camera.position.set(savePos.x, savePos.y, savePos.z) : this.game.camera.position.set(0, 0, 0);
+		if (saveRot) this.game.camera.rotation.set(saveRot.x, saveRot.y, saveRot.z);
+		
+		if (!this.game.listener) this.game.listener = new THREE.AudioListener();
+		this.game.camera.add(this.game.listener)
+
+		this.game.pitchObject = new THREE.Object3D()
+		this.game.pitchObject.add(this.game.camera)
+
+		const savePlayerPos = this.game.player ? this.game.player.position.clone() : null
+		const savePlayerRot = this.game.player ? this.game.player.rotation.clone() : null
+
+		this.game.player = new THREE.Object3D()
+
+		savePlayerPos
+		? this.game.player.position.set(savePlayerPos.x, savePlayerPos.y, savePlayerPos.z)
+		: this.game.player.position.set(0, 0, 0);
+		if (savePlayerRot) this.game.player.rotation.set(savePlayerRot.x, savePlayerRot.y, savePlayerRot.z);
+
+		this.game.player.add(this.game.pitchObject)
+		this.game.player.updateMatrixWorld(true)
+
+		this.game.scene.add(this.game.player)
+	}
+
+	checkGPU() {
+		try {
+			const gl = this.game.renderer.getContext()
+			if (!gl) return false;
+
+			const debugInfo = gl.getExtension('WEBGL_debug_renderer_info')
+			let vendor = ''
+			let renderer = ''
+
+			if (debugInfo) {
+				vendor = gl.getParameter(debugInfo.UNMASKED_VENDOR_WEBGL) || ''
+				renderer = gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL) || ''
+			} else {
+				vendor = gl.getParameter(gl.VENDOR) || ''
+				renderer = gl.getParameter(gl.RENDERER) || ''
+			}
+
+			const fullInfo = (vendor + ' ' + renderer).toLowerCase()
+
+			// console.log('GPU info:', vendor, renderer) //?? GRAPHICS CARD INFO
+
+			// ha a stringben gyanús szavak vannak, akkor CPU fallback
+			const blacklist = ['swiftshader', 'software', 'llvmpipe', 'mesa', 'angle (google', 'soft']
+			const isSoftware = blacklist.some(word => fullInfo.includes(word))
+
+			return !isSoftware
+		} catch (e) {
+			console.warn('GPU check failed:', e)
+			return false
+		}
+	}
+}

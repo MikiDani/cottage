@@ -1,0 +1,1405 @@
+import * as THREE from 'three'
+import $ from 'jquery'
+
+export default class Input {
+  constructor(game) {
+    this.game = game
+
+    this.lastKeyTime = 0
+    this.selectedObjectIndex = 0
+    this.gravity = 0
+
+    this.isCrouching = false
+    this.originalHeight = null
+    this.waitingStandUp = false
+
+    this.mouseMoveTimer = 0
+    this.eventMouse = { x: 0, y: 0 }
+    this.lastEventMouse
+    this.chechLookInterval = null
+    this.lastActionCursorActive = false
+    this.cursorOverGameUi = false
+
+    this.lastWeaponSwitchTime = -Infinity
+    this.weaponSwitchDelay = 800
+
+    // MOUSE MOVE
+    $(document).on('mousemove', event => {
+      this.checkMousePositionOptions(event)
+    })
+
+    // MOUSE WHEEL
+    document.addEventListener("wheel", function(e) {
+      if (e.ctrlKey) e.preventDefault();
+    }, { passive: false })
+
+    // DISABLE BROWSER SHORTCUTS
+    window.addEventListener('keydown', e => {
+      if (e.ctrlKey && (['+', '-', '0'].includes(e.key) || e.code === 'KeyE')) {
+        e.preventDefault()
+      }
+    }, { capture: true, passive: false })
+
+    // RESIZE
+    $(window).on('resize', () => {
+      this.game.graphics.reloadScreen()
+    })
+
+    this.checkLookingInterval()
+  }
+
+  resetautoMovePlayerData() {
+    this.game.autoMovePlayerData = {
+      ...this.game.autoMovePlayerData,
+      mode: null,
+      weapon: null,
+    }
+  }
+
+  checkLookingInterval() {
+    this.chechLookInterval = setInterval(() => {
+      if (this.game.playerDead) return;
+
+      const now = Date.now()
+
+      if (now - this.mouseMoveTimer > 200) {
+        if (document.pointerLockElement === null && this.game.currentState == 'game') {
+
+          if (this.cursorOverGameUi) {
+            this.setDefaultCursor()
+            return;
+          }
+
+          this.mouseMoveTimer = Date.now()
+
+          const mouse = new THREE.Vector2()
+          mouse.x = (this.eventMouse.x / window.innerWidth) * 2 - 1
+          mouse.y = -(this.eventMouse.y / window.innerHeight) * 2 + 1
+
+          const raycaster = new THREE.Raycaster()
+          raycaster.setFromCamera(mouse, this.game.camera)
+
+          //-- 1. CHECK FISRT HIT MESH
+          let sceneIntersects = raycaster.intersectObjects(Object.values(this.game.loadedMeshs), true)
+          let firstSolidIntersect = sceneIntersects.find(hit => !hit.object.parent?.pervious)
+
+          let findLook = false
+          let findUse = false
+
+          if (firstSolidIntersect) {
+            const meshGroup = firstSolidIntersect.object.parent
+
+            if (meshGroup?.visible) {
+              const cameraPos = new THREE.Vector3()
+              this.game.camera.getWorldPosition(cameraPos)
+
+              const distance = cameraPos.distanceTo(firstSolidIntersect.point)
+
+              // const found = this.game.map.actionelements.find(pair => pair[0] === meshGroup) // old
+
+              const found = this.game.map.actionelements.find(pair => {
+                if (pair[0] !== meshGroup) return false
+                if (this.game.gameplay.isOneShotClickDone(pair[1])) return false
+                return true;
+              })
+
+              if (found) {
+                if (this.game.playerMouse.mode == 'look') {
+                  if (meshGroup.text) {
+                    if (distance < found[1].conditions.distance_far) {
+                      findLook = true
+                    }
+                  }
+                } else if (this.game.playerMouse.mode == 'use') {
+                  if (found[1].name != 'TEXT') {
+                    if (distance < found[1].conditions.distance_far) {
+                      findUse = true
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          const actionCursorActive = findLook || findUse
+
+          if (actionCursorActive && !this.lastActionCursorActive) {
+            this.game.sound.play(301 /* click2 */, { volume: 0.1, loop: false })
+          }
+
+          this.lastActionCursorActive = actionCursorActive
+
+          if (this.game.playerMouse.mode == 'look') {
+            this.setCursorClass(findLook ? 'cursor-look-on' : 'cursor-look-off')
+          } else if (this.game.playerMouse.mode == 'use') {
+            if (findUse) {
+              this.setCursorClass(this.game.playerMouse.selectedObject ? 'cursor-get-on' : 'cursor-use-on')
+            } else {
+              this.setCursorClass(this.game.playerMouse.selectedObject ? 'cursor-get-off' : 'cursor-use-off')
+            }
+          }
+        }
+      }
+    }, 100)
+  }
+
+  setCursorClass(className) {
+    this.removeAllCursorClass()
+    $('html').addClass(className)
+  }
+
+  checkMousePositionOptions(event) {
+    if (!event) return;
+
+    this.lastEventMouse = event
+    this.eventMouse.x = event.clientX
+    this.eventMouse.y = event.clientY
+
+    this.cursorOverGameUi = this.game.currentState == 'game' && $(event.target).closest('#text-box-container').length > 0
+
+    if (this.cursorOverGameUi) {
+      this.setDefaultCursor()
+      return;
+    }
+
+    if (this.game.playerMouse.mode == 'use' && $('#cursor-text-box:visible').length) {
+      $('#cursor-text-box').css({ left: event.clientX + 40 + 'px', top: event.clientY - 10 + 'px' })
+    }
+  }
+
+  async gameControls() {
+    // mouse right button off
+    $(document).on("contextmenu", function(event) {
+      event.preventDefault(); event.stopPropagation(); // console.log("Jobb klikk letiltva!")
+    });
+
+    // MOUSE INVENTORY BUTTON
+    $(document).on('mousedown', e => {
+      if (e.button == 0 && $(e.target).attr('id') == 'weapon0-selector') {
+        $(document).trigger($.Event('keydown', { key: '0', which: 48, keyCode: 48, manualWeaponSwitch: true }))
+        return;
+      }
+
+      if (e.button == 0 && $(e.target).attr('id') == 'weapon1-selector') {
+        $(document).trigger($.Event('keydown', { key: '1', which: 49, keyCode: 49, manualWeaponSwitch: true }))
+        return;
+      }
+
+      if (e.button == 0 && $(e.target).attr('id') == 'weapon2-selector') {
+        $(document).trigger($.Event('keydown', { key: '2', which: 50, keyCode: 50, manualWeaponSwitch: true }))
+        return;
+      }
+
+      if (e.button == 0 && $(e.target).attr('id') == 'weapon3-selector') {
+        $(document).trigger($.Event('keydown', { key: '3', which: 51, keyCode: 51, manualWeaponSwitch: true }))
+        return;
+      }
+
+      // RIGHT MOUSE CLICK
+      if (e.button == 2 || e.button == 0 && this.game.currentState == 'game' && $(e.target).attr('id') == 'inventory-selector') {
+        e.preventDefault(); e.stopPropagation();
+
+        if (!this.game.move.active) return;
+        if (this.game.startGameInfoText || this.game.finishGameInfoText || this.game.waitingGameInfoText) return;
+
+        if (this.game.inventory.readArray.readType !== null) return;
+        this.getActualCursor()
+        this.changeGameOrInventory()
+      }
+
+      // MOUSE ACTION: USE
+      if (e.button == 0 && this.game.currentState == 'game' && $(e.target).attr('id') == 'use-selector') {
+        e.preventDefault(); e.stopPropagation();
+        if (this.game.playerMouse.selectedObject) this.removeUsedObject()
+        this.useSelectorChange()
+        return;
+      }
+
+      // MOUSE ACTION: LOOK
+      if (e.button == 0 && this.game.currentState == 'game' && $(e.target).attr('id') == 'look-selector') {
+        e.preventDefault(); e.stopPropagation();
+        if (this.game.playerMouse.selectedObject) this.removeUsedObject()
+        this.lookSelectorChange()
+        return;
+      }
+
+      // CLOSE TEXT BUTTON
+      if (e.button == 0 && this.game.currentState == 'game' && ( $(e.target).attr('id') == 'text-box-close-button' || $(e.target).closest('#text-box').length )) {
+        e.preventDefault(); e.stopPropagation();
+        if (this.game.finishGameInfoText) return;
+
+        // START GAME TEXT REMOVE
+        if (this.game.startGameInfoText) {
+          this.game.startGameInfoText = false
+          this.game.waitingGameInfoText = false
+
+          this.game.move.active = false
+          $('#text-box-text').html('')
+          // WAIT PLAYER
+          setTimeout(() => {
+            this.game.move.active = true
+          }, 4000)
+        }
+
+        this.game.sound.play(300 /* click1 */, { volume: 0.1, loop: false })
+        this.game.menu.hideGameMessage()
+        return;
+      }
+    })
+
+    // INVENTORY EXIT CLICK
+    $(document).on('click', '#inventory-exit .inventory-close-button', (e) => {
+      e.preventDefault(); e.stopPropagation();
+      this.changeGameOrInventory()
+    })
+
+    $(document).on('click', '#inventory-item-text-container .item-text-container', (e) => {
+      if ($(e.currentTarget).html() == '') return;
+
+      const menu = this.game.inventory.inventoryMenu
+
+      if (!menu.selectedObject) {
+        menu.objectSelected = false
+        menu.selectedPosition = 0
+
+        $('#inventory-selected-item-container .item-selected-text-container').removeClass('text-hover text-selected')
+
+        this.game.loadedObjects[this.game.inventory.selectedObject.id].visible = false
+
+        menu.inventoryPosition = $(e.currentTarget).index('#inventory-item-text-container .item-text-container')
+
+        let selectedObjectIndex = this.game.playerObjects[menu.inventoryStartIndex + menu.inventoryPosition]
+        this.setInventorySelectedMeshObject(selectedObjectIndex)
+
+        menu.reloadInventory = true
+      }
+    });
+
+    $(document).on('click', '#arrow-up', () => { if (!this.game.inventory.inventoryMenu.selectedObject) { this.moveUp() } })
+    $(document).on('click', '#arrow-down', () => { if (!this.game.inventory.inventoryMenu.selectedObject) { this.moveDown() } })
+
+    // DOUBLE CLICK 2.
+    $(document).on('click', '#inventory-selected-item-container .item-selected-text-container:visible', e => {
+      if (!this.game.inventory.inventoryMenu.selectedObject) {
+        $('#inventory-item-text-container .item-text-container.text-hover').removeClass('text-hover').addClass('text-selected')
+        let $items = $('#inventory-selected-item-container .item-selected-text-container:visible')
+        this.game.inventory.inventoryMenu.selectedLength = $("#inventory-selected-item-container .item-selected-text-container:visible").length
+        let index = $items.index(e.currentTarget)
+
+        this.game.inventory.inventoryMenu.selectedPosition = index
+        this.game.inventory.inventoryMenu.objectSelected = true
+
+        $items.removeClass('text-hover text-selected')
+        $items.eq(index).addClass('text-hover')
+      }
+    })
+
+    $(document).on('click', '#inventory-selected-item-container .item-selected-text-container:visible', e => {
+      if (!this.game.inventory.inventoryMenu.selectedObject) {
+        let index = $('#inventory-selected-item-container .item-selected-text-container:visible').index(e.currentTarget)
+        this.game.inventory.inventoryMenu.selectedPosition = index
+        this.game.inventory.inventoryMenu.selectedObject = true
+        this.game.inventory.inventoryMenu.reloadInventory = true
+      }
+    })
+
+    // BOOK AND NOTE - ARROW RIGHT
+    $(document).on('click', '#book-arrow-right, #note-arrow-right', (e) => {
+      this.turnPage(1)
+    });
+
+    $(document).on('click', '#book-arrow-left, #note-arrow-left', (e) => {
+      this.turnPage(-1)
+    });
+
+    $(document).on('click', '#mouseorkey-selector', () => {
+      if (this.game.waitingGameInfoText) return;
+      $("#text-box").hide()
+      this.changeMouseLock()
+    });
+
+    // CLODE BOOK OR NOTE
+    $(document).on('click', '.book-close-button, .note-close-button', (e) => {
+      this.hitEscToInventory(e)
+    });
+
+    this.setupCameraControls()
+    this.mousePointerClickLoader()
+
+    // DIE ESC KEY
+    document.addEventListener('keydown', (e) => {
+      // SHIFT + F5 RELOAD
+      if (e.shiftKey && e.key == 'F5') {
+        e.preventDefault()
+        e.stopImmediatePropagation()
+
+        window.location.reload()
+        return
+      }
+
+      // DISABLE ESC IN MENU
+      if (this.game.currentState == 'menu' && e.key == 'Escape') {
+        e.preventDefault()
+        e.stopImmediatePropagation()
+        return;
+      }
+
+      // ESC TO MENU AFTER DIE
+      if (e.key != 'Escape' || !this.game.playerDead) return;
+
+      e.preventDefault()
+      e.stopImmediatePropagation()
+
+      // WAIT 3 SEC AFTER THE DIE
+      if (Date.now() - this.game.playerDeathTime < 8000) return;
+
+      this.game.menu.open()
+    }, true)
+
+    // // // //
+    // KEYS
+    $(document).on('keydown', async (e) => {
+      // STOP PLAYER MOVE
+      if (!this.game.move.active) {
+        e.preventDefault(); e.stopPropagation();
+        // console.log('stop move...')
+        return;
+      }
+
+      if (e.key == 'Escape' && this.game.currentState == 'game') {
+        this.game.menu.open()
+        return;
+      }
+
+      // GAME KEYS
+      if (this.game.currentState == 'game') {
+        if (['0', '1', '2', '3'].includes(e.key)) {
+          e.preventDefault()
+          e.stopPropagation()
+
+          const weapon = Number(e.key)
+
+          if (this.game.finishGameInfoText) return;
+          if (weapon == Number(this.game.playerMouse.selectedHeand)) return;
+
+          if (weapon == 1 && !this.game.playerMouse.lamp) return;
+          if (weapon == 2 && !this.game.playerMouse.knife) return;
+          if (weapon == 3 && !this.game.playerMouse.cigarette) return;
+
+          if (e.originalEvent || e.manualWeaponSwitch) {
+            if (e.originalEvent?.repeat) return;
+
+            const now = performance.now()
+
+            if (now - this.lastWeaponSwitchTime < this.weaponSwitchDelay) return;
+
+            this.lastWeaponSwitchTime = now
+          }
+        }
+
+        if(e.key =='0') {
+          e.preventDefault(); e.stopPropagation()
+        if (this.game.finishGameInfoText) return;
+
+          this.game.gameplay.startHandSwitch(0)
+        }
+
+        if(e.key =='1') {
+          e.preventDefault(); e.stopPropagation();
+          if (this.game.finishGameInfoText) return;
+          if (!this.game.playerMouse.lamp) return;
+
+          // CHECK OIL
+          const oil = Number(this.game.map?.player?.oil ?? 0)
+
+          if (oil <= 0) {
+            this.lastWeaponSwitchTime = performance.now()
+
+            $('#text-box-text').html("I've run out of oil.")
+            $('#text-box').removeClass('text-box-centered').show()
+
+            setTimeout(() => {
+              $('#text-box').hide()
+              $('#text-box-text').html('')
+            }, 3000)
+
+            return;
+          }
+
+          $("#oil-container").show()
+          if (this.game.playerMouse.selectedHeand != 1) this.game.gameplay.removeHeandLight()
+          this.resetautoMovePlayerData()
+
+          const camQuat = new THREE.Quaternion()
+          this.game.camera.getWorldQuaternion(camQuat)
+          const euler = new THREE.Euler().setFromQuaternion(camQuat, 'YXZ') // X → pitch (fel–le nézés)
+
+          // AUTO MOVE PLAYER HEAND CENTER
+          if (THREE.MathUtils.radToDeg(euler.x) < 25 && THREE.MathUtils.radToDeg(euler.x) > -30) {
+            this.game.gameplay.startHandSwitch(1)
+          } else {
+            this.game.autoMovePlayerData = {
+              ...this.game.autoMovePlayerData,
+              mode: 'y-center',
+              weapon: 1,
+            }
+          }
+        }
+
+        if(e.key =='2') {
+          e.preventDefault(); e.stopPropagation();
+          if (this.game.finishGameInfoText) return;
+          if (!this.game.playerMouse.knife) return;
+
+          $("#oil-container").hide()
+
+          this.game.gameplay.removeHeandLight()
+          this.resetautoMovePlayerData()
+
+          if (this.game.playerMouse.selectedHeand != 2) this.game.sound.play(210, {volume: 1})
+
+          this.game.gameplay.startHandSwitch(2)
+          this.game.playerMouse.mouseMaxPitch = this.game.mouseMaxPitchDefault
+          this.game.playerMouse.mouseMinPitch = this.game.mouseMinPitchDefault
+        }
+
+        if (e.key == 'Shift' && this.game.playerMouse.selectedHeand == 2) {
+          e.preventDefault(); e.stopPropagation();
+          if (this.game.playerMouse.playerAttack) return;
+
+          this.game.sound.play(this.game.gameplay.getArrayRandomId([210, 211]), {volume: 1})
+
+          this.game.playerMouse.playerAttack = true
+
+          setTimeout(() => {
+            this.game.playerMouse.playerAttack = false
+            this.game.gameplay.playerAttack()
+          }, 500)
+
+          return;
+        }
+
+        if(e.key =='3') {
+          e.preventDefault(); e.stopPropagation();
+          if (this.game.finishGameInfoText) return;
+
+          if (!this.game.playerMouse.cigarette) return;
+
+          $("#oil-container").hide()
+
+          this.game.gameplay.removeHeandLight()
+          this.resetautoMovePlayerData()
+
+          this.game.gameplay.startHandSwitch(3)
+          this.game.playerMouse.mouseMaxPitch = this.game.mouseMaxPitchDefault
+          this.game.playerMouse.mouseMinPitch = this.game.mouseMinPitchDefault
+
+          this.game.sound.play(204, /* player-cough1 */ {volume: 0.3})
+        }
+
+        // CONSOLE SCREEN
+        if(e.key =='9') {
+          e.preventDefault(); e.stopPropagation();
+          $("#loading-container").toggle()
+        }
+
+        // INVENTORY
+        if(e.key =='Enter') {
+          e.preventDefault(); e.stopPropagation();
+          this.changeGameOrInventory()
+        }
+
+        // POINTERLOCK MOUSE
+        if (e.key == 'f' || e.key == 'F') {
+          e.preventDefault(); e.stopPropagation();
+          if (this.game.startGameInfoText || this.game.finishGameInfoText || this.game.waitingGameInfoText) return;
+
+          this.game.menu.hideGameMessage()
+          this.changeMouseLock()
+          return;
+        }
+
+        // USE MOUSE MODE
+        if (e.key == 'e' || e.key == 'E') {
+          e.preventDefault(); e.stopPropagation();
+          if (this.game.finishGameInfoText) return;
+          if (this.game.playerMouse.selectedObject) this.removeUsedObject()
+          this.useSelectorChange()
+          return;
+        }
+
+        // LOOK MOUSE MODE
+        if (e.key == 'q' || e.key == 'Q') {
+          e.preventDefault(); e.stopPropagation();
+          if (this.game.finishGameInfoText) return;
+          if (this.game.playerMouse.selectedObject) this.removeUsedObject()
+          this.lookSelectorChange()
+          return
+        }
+      }
+
+      // INVENTORY KEYS
+      if (this.game.currentState == 'inventory') {
+
+        // BOOK AND NOTE
+        if (e.key == 'ArrowRight' || e.key == 'd' || e.key == 'D') this.turnPage(1);
+        if (e.key == 'ArrowLeft' || e.key == 'a' || e.key == 'A') this.turnPage(-1);
+
+        // ESC
+        if (e.key == 'Escape' || e.key == 'Backspace') this.hitEscToInventory(e);
+
+        if (!this.game.inventory.inventoryMenu.selectedObject) {
+          if (!this.game.inventory.inventoryMenu.objectSelected) {
+
+            if ($('#book-container:visible').length || $('#note-container:visible').length) return
+
+            // FIRST LEVEL MOVE - WHAT
+            if (e.key == 'ArrowUp' || e.key == 'w' || e.key == 'W') this.moveUp();
+            if (e.key == 'ArrowDown' || e.key == 's' || e.key == 'S') this.moveDown();
+
+            if (e.key == 'Enter' || e.key == 'ArrowRight' || e.key == 'd' || e.key == 'D') {
+              this.game.inventory.inventoryMenu.objectSelected = true
+              this.game.inventory.inventoryMenu.reloadInventory = true
+              $('#inventory-item-text-container .item-text-container.text-hover').removeClass('text-hover').addClass('text-selected')
+            }
+          } else {
+            // SECOND LEVEL MOVE - HOW
+            if (e.key == 'ArrowUp' || e.key == 'w' || e.key == 'W') {
+              if (this.game.inventory.inventoryMenu.selectedPosition > 0) {
+                this.game.inventory.inventoryMenu.selectedPosition--
+                this.game.inventory.inventoryMenu.reloadInventory = true
+              }
+            }
+
+            if (e.key == 'ArrowDown' || e.key == 's' || e.key == 'S') {
+              if (this.game.inventory.inventoryMenu.selectedPosition < this.game.inventory.inventoryMenu.selectedLength - 1) {
+                this.game.inventory.inventoryMenu.selectedPosition++
+                this.game.inventory.inventoryMenu.reloadInventory = true
+              }
+            }
+
+            if (e.key == 'Enter') {
+              this.game.inventory.inventoryMenu.selectedObject = true
+              this.game.inventory.inventoryMenu.reloadInventory = true
+            }
+
+            // SELECTED OBJECT MOVE
+            if (e.key == 'Backspace' || e.key == 'ArrowLeft' || e.key == 'a' || e.key == 'A') {
+              this.game.inventory.inventoryMenu.objectSelected = false
+              this.game.inventory.inventoryMenu.selectedPosition = 0
+              this.game.inventory.inventoryMenu.reloadInventory = true
+              $('#inventory-item-text-container .item-text-container.text-selected').removeClass('text-selected').addClass('text-hover')
+            }
+          }
+        }
+      }
+
+      // GAME KEYS
+      if (this.game.currentState == 'menu') {
+        return
+      }
+
+    });
+    this.game.inputsLoading = true
+  }
+
+  hitEscToInventory(e = null) {
+    let closeInventory = this.game.inventory.readArray.readData?.id == 'book_3' && this.game.inventory.readArray.readIndex == 3
+
+    this.game.inventory.readArray = {
+      readType: null,
+      readData: null,
+      readIndex: 0,
+    }
+
+    if ($("#book-container").css('display') == 'flex') {
+      $("#book-background").removeClass('anim-in').addClass('anim-out')
+      setTimeout(() => {
+        $("#book-background").removeClass('anim-out')
+        $("#book-container").css('display', 'none')
+
+        // IF READ BOOK CLOSED
+        if (closeInventory) {
+          this.removeUsedObject()
+          this.game.play = true
+          this.game.currentState = 'game'
+          this.game.showHideOptions('game')
+        }
+      }, 300)
+      return;
+    }
+
+    if ($("#note-container").css('display') == 'flex') {
+      $("#note-background").removeClass('anim-in').addClass('anim-out')
+      setTimeout(() => {
+        $("#note-background").removeClass('anim-out')
+        $("#note-container").css('display', 'none')
+      }, 300)
+      return;
+    }
+
+    // BACK GAME
+    this.removeUsedObject()
+    this.game.play = true
+    this.game.currentState = 'game'
+    this.game.showHideOptions('game')
+
+    if (e) e.stopPropagation();
+    if (e) e.preventDefault();
+  }
+
+  changeGameOrInventory() {
+    if (this.game.playerDead && this.game.currentState == 'game') return;
+    if (this.game.currentState == 'game' && (!this.game.mapLoading || this.game.$loading.is(':visible'))) return;
+
+    if (this.game.currentState == 'game') {
+      // GO INVENTORY
+      $("#game-blood").removeClass("play")
+      if (document.pointerLockElement === this.game.canvas) document.exitPointerLock();
+      this.setDefaultCursor()
+      this.game.play = false
+      this.game.currentState = 'inventory'
+      this.game.showHideOptions('inventory')
+
+    } else if (this.game.currentState == 'inventory') {
+      // BACK GAME
+      $("#game-blood").removeClass("play")
+      this.removeUsedObject()
+      this.game.play = true
+      this.game.currentState = 'game'
+      this.game.showHideOptions('game')
+    }
+  }
+
+  removeUsedObject() {
+    this.game.playerMouse.selectedObject = null
+    $("#cursor-text-box").hide().html('')
+
+    if (this.game.playerMouse.mode != 'use' && this.game.playerMouse.mode != 'look') {
+      this.game.playerMouse.mode = 'look'
+    }
+
+    setTimeout(() => {
+      if (this.game.currentState == 'game') this.getActualCursor()
+    }, 0)
+  }
+
+  moveUp() {
+    this.game.inventory.inventoryMenu.reloadInventory = true
+
+    // DEFINITELY BACK
+    if (this.game.inventory.inventoryMenu.objectSelected) this.definitelyBack();
+
+    if (this.game.inventory.inventoryMenu.inventoryPosition > 0) {
+      // HIDE OBJECT
+      this.game.loadedObjects[this.game.inventory.selectedObject.id].visible = false
+      this.game.inventory.inventoryMenu.inventoryPosition--;
+    } else {
+      // MOVE inventoryStartIndex
+      if (this.game.inventory.inventoryMenu.inventoryStartIndex + this.game.inventory.inventoryMenu.inventoryPosition > 0) this.game.inventory.inventoryMenu.inventoryStartIndex--;
+    }
+
+    this.game.loadedObjects[this.game.inventory.selectedObject.id].visible = false
+    let selectedObjectIndex = this.game.playerObjects[this.game.inventory.inventoryMenu.inventoryStartIndex + this.game.inventory.inventoryMenu.inventoryPosition]
+    this.setInventorySelectedMeshObject(selectedObjectIndex)
+  }
+
+  moveDown() {
+    this.game.inventory.inventoryMenu.reloadInventory = true
+
+    // DEFINITELY BACK
+    if (this.game.inventory.inventoryMenu.objectSelected) this.definitelyBack();
+
+    if (this.game.inventory.inventoryMenu.inventoryPosition < this.game.inventory.inventoryMenu.inventoryLength - 1) {
+      // IF SHORT INVENTORY LIST
+      if (this.game.playerObjects.length <= 7 && this.game.inventory.inventoryMenu.inventoryPosition == this.game.playerObjects.length - 1) return;
+
+      // HIDE OBJECT
+      this.game.loadedObjects[this.game.inventory.selectedObject.id].visible = false
+      this.game.inventory.inventoryMenu.inventoryPosition++;
+    } else {
+      // MOVE inventoryStartIndex
+      if (this.game.inventory.inventoryMenu.inventoryStartIndex + this.game.inventory.inventoryMenu.inventoryPosition < this.game.playerObjects.length - 1) this.game.inventory.inventoryMenu.inventoryStartIndex++;
+    }
+
+    this.game.loadedObjects[this.game.inventory.selectedObject.id].visible = false
+    let selectedObjectIndex = this.game.playerObjects[this.game.inventory.inventoryMenu.inventoryStartIndex + this.game.inventory.inventoryMenu.inventoryPosition]
+    this.setInventorySelectedMeshObject(selectedObjectIndex)
+  }
+
+  turnPage(readIndexMove) {
+    if (this.game.inventory.readArray.readData) {
+      let length = this.game.inventory.readArray.readData.texts.length
+
+      let testValue = parseInt(this.game.inventory.readArray.readIndex) + parseInt(readIndexMove)
+
+      if (testValue >= 0 && testValue < length) {
+        this.game.inventory.readArray.readIndex = parseInt(this.game.inventory.readArray.readIndex) + parseInt(readIndexMove)
+
+        if (this.game.inventory.readArray.readType == 'letter') this.game.inventory.loadLetterPage();
+        if (this.game.inventory.readArray.readType == 'photo') this.game.inventory.loadPhotoPage();
+        if (this.game.inventory.readArray.readType == 'note') this.game.inventory.loadNotePage();
+        if (this.game.inventory.readArray.readType == 'book') this.game.inventory.loadBookPage();
+
+        // IF GOLD BOOK READ THIRD PAGE
+        if (this.game.inventory.readArray.readData.id == 'book_3' && this.game.inventory.readArray.readIndex == 3) {
+          $('#book-arrow-left').hide()
+          $('#oil-container').hide()
+          this.game.map.player.energy = 0;
+          this.game.energyModifyScreen(-100)
+        }
+      }
+    }
+  }
+
+  // -- CURSOR OPTIONS
+  removeAllCursorClass() {
+    $("html").removeClass('cursor-default').removeClass('cursor-look-on').removeClass('cursor-look-off').removeClass('cursor-use-on').removeClass('cursor-use-off').removeClass('cursor-get-on').removeClass('cursor-get-off')
+  }
+
+  setCursorClass(className) {
+    this.removeAllCursorClass()
+    $('html').addClass(className)
+  }
+
+  setDefaultCursor() {
+    this.setCursorClass('cursor-default')
+  }
+
+  setGetCursor() {
+    this.setCursorClass('cursor-get-off')
+  }
+
+  getActualCursor() {
+    if (this.game.currentState == 'game') {
+      if (this.game.playerMouse.mode == 'use') this.useSelectorChange()
+      if (this.game.playerMouse.mode == 'look') this.lookSelectorChange()
+
+    } else if (this.game.currentState == 'inventory') {
+      this.setDefaultCursor()
+    }
+  }
+
+  useSelectorChange() {
+    if (document.pointerLockElement) document.exitPointerLock()
+    this.game.isPointerLocked = false
+    $('#mouseorkey-selector').removeClass('mouse-selector-pic').addClass('key-selector-pic')
+
+    this.game.playerMouse.mode = 'use'
+    this.setCursorClass('cursor-use-off')
+  }
+
+  lookSelectorChange() {
+    if (document.pointerLockElement) document.exitPointerLock()
+    this.game.isPointerLocked = false
+    $('#mouseorkey-selector').removeClass('mouse-selector-pic').addClass('key-selector-pic')
+
+    this.game.playerMouse.mode = 'look'
+    this.setCursorClass('cursor-look-off')
+  }
+
+  // --
+
+  forceCrouch() {
+    if (this.isCrouching) return;
+
+    const box = this.game.playerBoundingBox
+    this.originalHeight = box.y
+    box.y = this.originalHeight * 0.5
+
+    this.isCrouching = true
+    this.game.jumpState.isLocked = true
+  }
+
+  setInventorySelectedMeshObject(inventoryIndex) {
+    let object = this.game.loadedObjects.find(obj => obj && obj.index == inventoryIndex)
+    if (object) this.game.inventory.selectedObject = object;
+  }
+
+  definitelyBack() {
+    this.game.inventory.inventoryMenu.objectSelected = false
+    this.game.inventory.inventoryMenu.selectedPosition = 0
+
+    $('#inventory-item-text-container .item-text-container').removeClass('text-selected')
+    $('#inventory-selected-item-container .item-selected-text-container').removeClass('text-hover text-selected')
+  }
+
+  setupCameraControls() {
+    this.game.rotateSpeed = THREE.MathUtils.degToRad(this.game.move.rotateDeg)
+    this.game.keysPressed = new Set()
+
+    this.game.isGrounded = false
+    this.game.jumpState = {
+      isJumping: false,
+      size: 0.5,
+      startY: 0,
+      targetY: 0,
+      startTime: 0,
+      duration: 200,
+      isLocked: false,
+      cooldownTime: 1000
+    };
+
+    window.addEventListener('keydown', (e) => {
+      if (typeof e.key == 'string' && !(e.key == 'Shift' && e.repeat)) this.game.keysPressed.add(e.key.toLowerCase());
+
+      if (e.key == 'c' || e.key == 'C') {
+        e.preventDefault()
+        e.stopPropagation()
+
+        if (this.isCrouching) return;
+        if (this.game.jumpState.isJumping || this.game.jumpState.isLocked || !this.game.isGrounded) return;
+
+        const player = this.game.player
+        const box = this.game.playerBoundingBox
+
+        this.originalHeight = box.y
+
+        const newHeight = this.originalHeight * 0.5
+        const diff = this.originalHeight - newHeight
+
+        box.y = newHeight
+        // player.position.y -= diff / 2
+
+        this.isCrouching = true
+        this.game.jumpState.isLocked = true
+      }
+    })
+
+    window.addEventListener('keyup', (e) => {
+      if (typeof e.key == 'string') this.game.keysPressed.delete(e.key.toLowerCase())
+
+      if (e.key == 'c' || e.key == 'C') {
+        e.preventDefault()
+        e.stopPropagation()
+
+        if (this.game.playerDead) return;
+        if (!this.isCrouching) return;
+
+        const player = this.game.player
+        const box = this.game.playerBoundingBox
+
+        const crouchHeight = box.y
+        const diff = this.originalHeight - crouchHeight
+        const standPosition = player.position.clone()
+        standPosition.y += diff
+
+        box.y = this.originalHeight
+        const blocked = this.willCollide(standPosition)
+        box.y = crouchHeight
+
+        if (blocked) {
+          setTimeout(() => {
+            if (this.isCrouching && !this.game.keysPressed.has('c')) {
+              window.dispatchEvent(new KeyboardEvent('keyup', { key: 'c' }))
+            }
+          }, 100)
+          return;
+        }
+
+        box.y = this.originalHeight
+        player.position.copy(standPosition)
+
+        this.isCrouching = false
+        this.game.jumpState.isLocked = false
+      }
+    })
+
+    document.addEventListener('wheel', (e) => {
+      // INVENTORY MOVE
+      if (this.game.currentState == 'inventory') {
+        e.preventDefault()
+
+        if (e.ctrlKey || e.deltaY == 0) return;
+
+        $(document).trigger($.Event('keydown', { key: e.deltaY < 0 ? 'w' : 's' }))
+        return;
+      }
+      // SEE UP / DOWN
+      if (this.game.currentState != 'game' || this.game.isPointerLocked || this.game.finishGameInfoText || this.game.playerDead) return;
+
+      const pitchLimit = THREE.MathUtils.degToRad(this.game.playerMouse.mouseMaxPitch)
+
+      if (e.deltaY > 0) {
+        this.game.pitchObject.rotation.x -= this.game.rotateSpeed
+      } else {
+        this.game.pitchObject.rotation.x += this.game.rotateSpeed
+      }
+
+      this.game.pitchObject.rotation.x = Math.max(
+        -pitchLimit,
+        Math.min(pitchLimit, this.game.pitchObject.rotation.x)
+      )
+    }, { passive: false })
+
+  }
+
+  willCollide(testPos) {
+    const size = this.game.playerBoundingBox.clone()
+
+    // HEAD AND JUMP CORRECTION
+    const center = testPos.clone()
+
+    center.y += (this.game.playerYModify - size.y / 2)
+
+    const cameraBox = new THREE.Box3().setFromCenterAndSize(center, size)
+    // cameraBox.max.y += 0.15
+    cameraBox.max.y += 0.095
+
+    return this.game.boundingBoxes.some(box =>
+      box.intersectsBox(cameraBox)
+    )
+  }
+
+  hasGround(testPos) {
+    const size = this.game.playerBoundingBox.clone()
+
+    size.x *= 0.75
+    size.z *= 0.75
+    size.y = 0.08
+
+    const center = testPos.clone()
+    center.y += this.game.playerYModify - this.game.playerBoundingBox.y / 2 - 0.04
+
+    const groundBox = new THREE.Box3().setFromCenterAndSize(center, size)
+
+    return this.game.boundingBoxes.some(box =>
+      box.intersectsBox(groundBox)
+    )
+  }
+
+  testMove(offset, allowStep = false) {
+    const player = this.game.player
+    const start = player.position.clone()
+
+    if (this.game.ghostMode) {
+      player.position.add(offset)
+      return true
+    }
+
+    const isHorizontalMove = offset.y == 0
+    const startHasGround = this.hasGround(start)
+
+    // 1) Teljes mozgás
+    const target = start.clone().add(offset)
+    if (!this.willCollide(target)) {
+      if (isHorizontalMove && startHasGround && !this.hasGround(target)) return false
+
+      player.position.copy(target)
+      return true
+    }
+
+    // 2) Tengelyenkénti csúsztatás
+    let moved = false
+    let blocked = false
+
+    const dx = new THREE.Vector3(offset.x, 0, 0)
+    const tryX = start.clone().add(dx)
+    if (!this.willCollide(tryX) && (!isHorizontalMove || !startHasGround || this.hasGround(tryX))) {
+      player.position.copy(tryX)
+      moved = true
+    } else blocked = true
+
+    const dz = new THREE.Vector3(0, 0, offset.z)
+    const tryZ = player.position.clone().add(dz)
+    if (!this.willCollide(tryZ) && (!isHorizontalMove || !startHasGround || this.hasGround(tryZ))) {
+      player.position.copy(tryZ)
+      moved = true
+    } else {
+      blocked = true
+    }
+
+    if (allowStep && blocked) {
+      const stepIncrement = 0.02
+
+      for (let height = stepIncrement; height <= this.game.stepHeight + 0.0001; height += stepIncrement) {
+        const raised = start.clone()
+        raised.y += height
+
+        // Fej fölötti ütközés ellenőrzése
+        if (this.willCollide(raised)) break
+
+        // Előrelépés az adott magasságon
+        const stepTarget = raised.clone().add(offset)
+        if (this.willCollide(stepTarget)) continue
+
+        // Van-e alátámasztás a fellépéshez?
+        const supportProbe = stepTarget.clone()
+        supportProbe.y -= height + 0.01
+
+        if (!this.willCollide(supportProbe)) continue
+
+        player.position.copy(stepTarget)
+        this.game.keysPressed.delete('shift')
+        return true
+      }
+    }
+
+    return moved
+  }
+
+  changeMouseLock() {
+    if (this.game.playerDead) return;
+    if (this.game.finishGameInfoText) return;
+
+    $('#mouseorkey-selector').removeClass('key-selector-pic').removeClass('mouse-selector-pic')
+    if (document.pointerLockElement === this.game.canvas) {
+      // console.log('PointerLock OFF...')
+      document.exitPointerLock()
+      $('#mouseorkey-selector').addClass('key-selector-pic')
+    } else {
+      // console.log('PointerLock ON...')
+      this.game.canvas.requestPointerLock()
+      $('#mouseorkey-selector').addClass('mouse-selector-pic')
+    }
+  }
+
+  mousePointerClickLoader() {
+    this.game.isPointerLocked = false
+
+    document.addEventListener('pointerlockchange', () => {
+      this.game.isPointerLocked = document.pointerLockElement == this.game.canvas
+
+      if (this.game.currentState == 'game' && this.game.playerMouse.selectedObject) {
+        $('#cursor-text-box').toggle(!this.game.isPointerLocked)
+      }
+
+      if (this.game.isPointerLocked) return;
+
+      if (this.game.currentState == 'game') this.getActualCursor()
+      else this.setDefaultCursor()
+    })
+
+    $(document).on('mousemove', { game: this.game }, function(event) {
+      const g = event.data.game
+
+      if (g.playerDead) return;
+      if (!g.isPointerLocked) return;
+
+      const movementX = event.originalEvent.movementX || 0
+      const movementY = event.originalEvent.movementY || 0
+
+      g.player.rotation.y -= movementX * 0.002
+      g.pitchObject.rotation.x -= movementY * 0.002
+
+      const maxPitch = THREE.MathUtils.degToRad(g.playerMouse.mouseMaxPitch)
+      const minPitch = THREE.MathUtils.degToRad(g.playerMouse.mouseMinPitch)
+
+      g.pitchObject.rotation.x = Math.max(minPitch, Math.min(maxPitch, g.pitchObject.rotation.x))
+      g.camera.rotation.z = 0
+    })
+  }
+
+  updatePlayer(deltaTime = 16.6667) {
+    const deltaRatio = Math.min(deltaTime / 16.6667, 3)
+
+    const shift = this.game.keysPressed.has('shift')
+    let moved = false;
+
+    const direction = new THREE.Vector3(-Math.sin(this.game.player.rotation.y), 0, -Math.cos(this.game.player.rotation.y)).normalize()
+
+    if (this.game.keysPressed.has('w') || this.game.keysPressed.has('W') || this.game.keysPressed.has('arrowup')) {
+
+      this.speedController(true, 'w', deltaRatio)
+      this.game.move.playerRotationY = this.game.player.rotation.y
+
+      if (shift) {
+        if (!moved) {
+          moved = this.game.ghostMode
+          ? this.testMove(new THREE.Vector3(0, this.game.move.speed * deltaRatio, 0))
+          : this.testMove(direction.clone().multiplyScalar(this.game.move.speed * 1.6 * deltaRatio), true)
+        }
+      } else {
+        if (!moved) {
+          moved = this.testMove(direction.clone().multiplyScalar(this.game.move.speed * deltaRatio), true)
+        }
+      }
+    }
+
+    if (this.game.keysPressed.has('s') || this.game.keysPressed.has('S') || this.game.keysPressed.has('arrowdown')) {
+
+      this.speedController(true, 's', deltaRatio)
+      this.game.move.playerRotationY = this.game.player.rotation.y
+
+      if (shift) {
+        if (!moved) {
+          moved = this.game.ghostMode
+          ? this.testMove(new THREE.Vector3(0, -this.game.move.speed * deltaRatio, 0))
+          : this.testMove(direction.clone().multiplyScalar(-this.game.move.speed * 1.6 * deltaRatio))
+        }
+      } else {
+        if (!moved) {
+          moved = this.testMove(direction.clone().multiplyScalar(-this.game.move.speed * deltaRatio))
+        }
+      }
+    }
+
+    if (this.game.keysPressed.has('a') || this.game.keysPressed.has('A') || this.game.keysPressed.has('arrowleft')) {
+      if (shift || this.game.isPointerLocked) {
+
+        this.speedController(true, 'a', deltaRatio)
+        this.game.move.playerRotationY = this.game.player.rotation.y
+        this.game.move.cameraUp = this.game.camera.up
+
+        const left = new THREE.Vector3().crossVectors(this.game.camera.up, direction).normalize().multiplyScalar(this.game.move.speed * deltaRatio)
+        moved ||= this.testMove(left)
+
+      } else {
+        this.game.player.rotation.y += this.game.rotateSpeed * deltaRatio
+        moved = true
+      }
+    }
+
+    if (this.game.keysPressed.has('d') || this.game.keysPressed.has('D') || this.game.keysPressed.has('arrowright')) {
+      if (shift || this.game.isPointerLocked) {
+
+        this.speedController(true, 'd', deltaRatio)
+        this.game.move.playerRotationY = this.game.player.rotation.y
+        this.game.move.cameraUp = this.game.camera.up
+
+        const right = new THREE.Vector3().crossVectors(direction, this.game.camera.up).normalize().multiplyScalar(this.game.move.speed * deltaRatio)
+        moved ||= this.testMove(right)
+
+      } else {
+        this.game.player.rotation.y -= this.game.rotateSpeed * deltaRatio
+        moved = true
+      }
+    }
+
+    if (!this.game.move.push && this.game.move.speed > 0) this.speedController(false, null, deltaRatio)
+    this.game.move.push = false
+
+    const pitchLimit = THREE.MathUtils.degToRad(80)
+
+    if (this.game.keysPressed.has('pagedown')) {
+      this.game.pitchObject.rotation.x -= this.game.rotateSpeed * deltaRatio;
+      this.game.pitchObject.rotation.x = Math.max(-pitchLimit, Math.min(pitchLimit, this.game.pitchObject.rotation.x))
+    }
+
+    if (this.game.keysPressed.has('pageup')) {
+      this.game.pitchObject.rotation.x += this.game.rotateSpeed * deltaRatio;
+      this.game.pitchObject.rotation.x = Math.max(-pitchLimit, Math.min(pitchLimit, this.game.pitchObject.rotation.x))
+    }
+
+    // ----- UGRÁS -----
+    if (this.game.keysPressed.has(' ') && this.game.isGrounded && !this.game.jumpState.isJumping && !this.game.jumpState.isLocked && !this.isCrouching) {
+      this.game.jumpState.isJumping = true
+      this.game.jumpState.startY = this.game.player.position.y
+      this.game.jumpState.targetY = this.game.player.position.y + this.game.jumpState.size
+      this.game.jumpState.startTime = performance.now()
+      this.game.isGrounded = false
+
+      // Ugrás tiltása cooldown idejére
+      this.game.jumpState.isLocked = true
+      setTimeout(() => {
+        this.game.jumpState.isLocked = false
+      }, this.game.jumpState.cooldownTime)
+    }
+
+    if (this.game.jumpState.isJumping) {
+      const elapsed = performance.now() - this.game.jumpState.startTime;
+      const maxJumpHeight = Math.min(elapsed / this.game.jumpState.duration, 1)
+      const newY = THREE.MathUtils.lerp(this.game.jumpState.startY, this.game.jumpState.targetY, maxJumpHeight)
+
+      const jumpOffset = new THREE.Vector3(0, newY - this.game.player.position.y, 0)
+      const testPos = this.game.player.position.clone().add(jumpOffset)
+
+      if (!this.willCollide(testPos)) {
+        this.game.player.position.y = newY
+      } else {
+        this.game.jumpState.isJumping = false
+      }
+
+      if (maxJumpHeight >= 0.6) this.game.jumpState.isJumping = false
+    }
+
+    // ----- GRAVITY -----
+    if (!this.game.jumpState.isJumping) {
+      const gravityOffset = (this.game.gravity)
+        ? new THREE.Vector3(0, this.game.currentGravity * deltaRatio, 0)
+        : new THREE.Vector3(0, 0, 0)
+
+      const testPos = this.game.player.position.clone().add(gravityOffset)
+
+      if (!this.willCollide(testPos)) {
+        if (this.game.gravity && this.fallStartY === null) {
+          this.fallStartY = this.game.player.position.y
+          this.game.keysPressed.delete('shift')
+        }
+
+        this.game.player.position.add(gravityOffset)
+        this.game.isGrounded = false
+      } else {
+        if (!this.game.isGrounded && this.fallStartY !== null) {
+          const fallDistance = this.fallStartY - this.game.player.position.y
+
+          if (fallDistance > 0.7) {
+            this.game.modifyPlayerEnergy(15)
+          }
+        }
+
+        this.fallStartY = null
+        this.game.isGrounded = true
+      }
+    }
+    return moved;
+  }
+
+  old_speedController(deltaRatio = 1, push, key) {
+    if (push) {
+      this.game.move.push = true
+      this.game.move.key = key
+
+      if (this.game.move.speed < this.game.move.max) this.game.move.speed += this.game.move.add * deltaRatio;
+    } else {
+      this.game.move.speed *= this.game.move.sub ** deltaRatio // / ** hatványozás
+
+      if (this.game.move.speed < 0.001) {
+        this.game.move.speed = 0
+        this.game.move.key = ''
+      } else {
+        const direction = new THREE.Vector3(-Math.sin(this.game.move.playerRotationY), 0, -Math.cos(this.game.move.playerRotationY)).normalize()
+        switch(this.game.move.key) {
+          case 'w':
+            this.testMove(direction.clone().multiplyScalar(this.game.move.speed), true)
+          break
+          case 's':
+            this.testMove(direction.clone().multiplyScalar(-this.game.move.speed));
+          break
+          case 'a':
+           this.testMove(new THREE.Vector3().crossVectors(this.game.move.cameraUp, direction).normalize().multiplyScalar(this.game.move.speed));
+          break
+          case 'd':
+            this.testMove(new THREE.Vector3().crossVectors(direction, this.game.move.cameraUp).normalize().multiplyScalar(this.game.move.speed))
+          break
+        }
+      }
+    }
+  }
+
+  speedController(push, key = null, deltaRatio = 1) {
+    if (push) {
+      this.game.move.push = true
+      this.game.move.key = key
+
+      if (this.game.move.speed < this.game.move.max) {
+        this.game.move.speed += this.game.move.add * deltaRatio
+        this.game.move.speed = Math.min(this.game.move.speed, this.game.move.max)
+      }
+    } else {
+      this.game.move.speed *= this.game.move.sub ** deltaRatio
+
+      if (this.game.move.speed < 0.001) {
+        this.game.move.speed = 0
+        this.game.move.key = ''
+      } else {
+        const direction = new THREE.Vector3(-Math.sin(this.game.move.playerRotationY), 0, -Math.cos(this.game.move.playerRotationY)).normalize()
+        const moveSize = this.game.move.speed * deltaRatio
+
+        switch(this.game.move.key) {
+          case 'w':
+            this.testMove(direction.clone().multiplyScalar(moveSize), true)
+          break
+
+          case 's':
+            this.testMove(direction.clone().multiplyScalar(-moveSize))
+          break
+
+          case 'a':
+            this.testMove(new THREE.Vector3().crossVectors(this.game.move.cameraUp, direction).normalize().multiplyScalar(moveSize))
+          break
+
+          case 'd':
+            this.testMove(new THREE.Vector3().crossVectors(direction, this.game.move.cameraUp).normalize().multiplyScalar(moveSize))
+          break
+        }
+      }
+    }
+  }
+
+  // CANVAS CLICK
+  actionsClicksCheck() {
+    let clickTimer
+
+    // MOUSEDOWN
+    $("#game-canvas").on('mousedown', (event) => {
+      clickTimer = setTimeout(() => {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+
+        this.handleClickEvent(event, 'mousedown');
+      }, 150);
+    });
+
+    // DBLCLICK
+    $("#game-canvas").on('dblclick', (event) => {
+      clearTimeout(clickTimer);
+      event.preventDefault()
+      event.stopImmediatePropagation()
+
+      this.handleClickEvent(event, 'dblclick');
+    });
+  }
+
+  // CLICK LOGICK
+  handleClickEvent(event, clickType) {
+    if (this.game.playerDead) return;
+    if (this.game.finishGameInfoText) return;
+    if (this.game.isPointerLocked) return;
+
+    const mouse = new THREE.Vector2()
+    mouse.x = (event.clientX / window.innerWidth) * 2 - 1
+    mouse.y = - (event.clientY / window.innerHeight) * 2 + 1
+
+    const raycaster = new THREE.Raycaster()
+    raycaster.setFromCamera(mouse, this.game.camera)
+
+    //-- 1. CHECK FISRT HIT MESH
+    let sceneIntersects = raycaster.intersectObjects(Object.values(this.game.loadedMeshs), true)
+
+    for (const action of this.game.map.actionelements) {
+      if (this.game.gameplay.isOneShotClickDone(action[1])) continue;
+
+      if (action[1].conditions.click == clickType) {
+        const intersects = raycaster.intersectObjects(action[0].children, true)
+        // IF HAVE CLICK SHOT MESH
+        if (intersects.length > 0) {
+
+          // 2. CHECK FISRT HIT MESH
+          let sceneIntersects = raycaster.intersectObjects(Object.values(this.game.loadedMeshs), true)
+          let firstSolidIntersect = sceneIntersects.find(hit => !hit.object.parent?.pervious)
+
+          if (firstSolidIntersect?.object.parent.name != intersects[0].object.parent.name) continue;
+          // SKIP IF NOT ACTIVE
+          if (!intersects[0].object.parent.visible) continue;
+
+          const cameraPos = new THREE.Vector3()
+          this.game.camera.getWorldPosition(cameraPos)
+          const hitPoint = intersects[0].point
+          const distance = cameraPos.distanceTo(hitPoint)
+
+          // IF LOOK MODE AND HAVE TEXT
+          if (this.game.playerMouse.mode == 'look' && action[0].text && distance < action[1].conditions.distance_far) {
+            this.game.sound.play(300 /* click1 */, { volume: 0.1, loop: false })
+            if ($("#text-box").is(":visible") && $("#text-box-text").html() == action[0].text) {
+              this.game.menu.hideGameMessage()
+              continue;
+            } else {
+              this.game.menu.showGameMessage(action[0].text)
+              continue;
+            }
+          }
+
+          // IF USE MODE
+          if (this.game.playerMouse.mode == 'use' && this.game.currentState == 'game') this.game.gameplay.checkActions(Date.now(), 'click', action, distance);
+
+        }
+      }
+    }
+
+    // REMOVE-CURSOR
+    this.getActualCursor()
+    this.game.playerMouse.selectedObject = null
+    $('#cursor-text-box').hide().html('')
+  }
+}

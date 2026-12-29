@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="icon" href="fc-tm2-favicon.svg" type="image/svg+xml">
+    <title>TM2 Engine - 3D Editor</title>
+    <link href="./css/editor.css" rel="stylesheet">
+</head>
+<body>
+    <div id="modal-bg">
+        <div class="center-box">
+            <div id="modal-container">
+                <div id="modal-title">LOGIN</div>
+                <input type="password" id="password" placeholder="password" value="1234">
+                <p id="message"></p>
+                <div class="mt-3">
+                    <button class="btn-login" onclick="login()">Enter</button>
+                </div>
+            </div>
+        </div>
+    </div>
+</body>
+<script>
+    function login() {
+        fetch("editor.php", {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: "password=" + encodeURIComponent(document.getElementById("password").value)
+        })
+        .then(res => res.json())
+        .then(data => {
+            if (data.success) {
+                localStorage.setItem("logged_in", "true");
+                window.location.href = "editor.html";
+            } else {
+                document.getElementById("message").innerText = "Incorrect password!";
+            }
+        });
+    }
+</script>
+</html>

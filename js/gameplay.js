@@ -1,0 +1,2792 @@
+import * as THREE from 'three';
+import $ from 'jquery';
+
+export default class Gameplay {
+  constructor(game) {
+    this.game = game
+    this.openFxItems = []
+
+    this.oilUseTimer = 0
+    this.oilUseDelay = 300
+
+    this.heandChangeDuration = 400
+    this.heandChangeDistance = 0.5
+  }
+
+  async update(deltaTime) {
+    // START / FINISH GAME INFO TEXT
+    if (this.game.startGameInfoText || this.game.finishGameInfoText) {
+      if (!this.game.waitingGameInfoText) {
+        const textName = this.game.startGameInfoText ? 'start_text' : 'finish_text'
+        const text = this.game.config.textdata.find(item => item.id == textName)?.text
+
+        $('#text-box-text').html(text)
+        $('#text-box').addClass('text-box-centered').show()
+
+        this.game.waitingGameInfoText = true
+      }
+
+      return;
+    }
+
+    if (this.game.waitingGameInfoText) return;
+
+    // MS AND TRIANGLE INFO
+    const triCount = this.game.renderer.info.render.triangles
+    if (this.game.menu.devTools && this.game.menu.renderInfo) {
+      const triCount = this.game.renderer.info.render.triangles
+      $('.delta-time-game').html(`${deltaTime.toFixed(0)} ms | tris: ${triCount}`).show()
+    } else {
+      $('.delta-time-game').hide()
+    }
+
+    // GRAVITI RESPONE
+    if (this.game.player.position.y < -5) this.game.player.position.y = 7
+
+    // REFRESH SOUND POSITION
+    await this.game.input.updatePlayer(deltaTime)
+
+    this.game.sound.listener.position.copy(this.game.camera.position)
+
+    // LAMP CENTER
+    await this.autoMovePlayer(deltaTime)
+    await this.updateBeings(deltaTime)
+    await this.updateHeand(deltaTime)
+    await this.startActions(deltaTime)
+
+    this.updateOpenFx(deltaTime)
+
+    // RENDER SCREEN
+    await this.game.renderer.render(this.game.scene, this.game.camera)
+
+    // RENDER HEAND
+    let selectedHeand = this.game.loadedHeands[this.game.playerMouse.selectedHeand]
+    if (!selectedHeand) return
+
+    this.game.renderer.autoClear = false
+    this.game.renderer.clearDepth()
+
+    if (selectedHeand.parent !== this.game.heandScene) {
+      this.game.heandScene.add(selectedHeand)
+    }
+
+    this.game.renderer.render(this.game.heandScene, this.game.camera)
+
+    this.game.renderer.autoClear = true
+
+    // USE OIL
+    if (this.game.playerMouse.selectedHeand == 1) {
+      if (this.game.map?.player?.oil <= 0) {
+        this.oilUseTimer = 0
+        this.startHandSwitch(0)
+        return;
+      }
+
+      this.oilUseTimer += deltaTime
+
+      if (this.oilUseTimer >= this.oilUseDelay) {
+        const useCount = Math.floor(this.oilUseTimer / this.oilUseDelay)
+        this.oilUseTimer = this.oilUseTimer % this.oilUseDelay
+
+        for (let i = 0; i < useCount; i++) {
+          if (this.game.map.player.oil <= 0) break
+
+          this.game.oilModifyScreen(-0.3)
+
+          if (this.game.map.player.oil <= 0) {
+            this.oilUseTimer = 0
+            this.startHandSwitch(0)
+            break
+          }
+        }
+      }
+    } else {
+      this.oilUseTimer = 0
+    }
+  }
+
+  startHandSwitch(weapon, nextMode = null) {
+    if (Number(this.game.playerMouse.selectedHeand) == weapon) {
+      if (nextMode) {
+        this.game.autoMovePlayerData = {
+          ...this.game.autoMovePlayerData,
+          mode: nextMode,
+          weapon: null,
+          handY: 0,
+          time: 0,
+          nextMode: null
+        }
+      }
+      return;
+    }
+
+    if (this.game.autoMovePlayerData.mode == 'hand-down' || this.game.autoMovePlayerData.mode == 'hand-up') return;
+
+    this.game.autoMovePlayerData = {
+      ...this.game.autoMovePlayerData,
+      mode: 'hand-down',
+      weapon: Number(weapon),
+      handY: 0,
+      time: 0,
+      nextMode: nextMode
+    }
+  }
+
+  async autoMovePlayer(deltaTime) {
+    if (this.game.autoMovePlayerData.mode == null) return
+
+    switch (this.game.autoMovePlayerData.mode) {
+      case 'y-center': {
+        const step = THREE.MathUtils.degToRad(5)
+        let x = this.game.pitchObject.rotation.x
+
+        x = THREE.MathUtils.euclideanModulo(x + Math.PI, Math.PI * 2) - Math.PI
+
+        if (Math.abs(x) <= step) {
+          this.game.pitchObject.rotation.x = 0
+
+          const weapon = this.game.autoMovePlayerData.weapon
+
+          this.game.autoMovePlayerData.mode = null
+          this.game.autoMovePlayerData.weapon = null
+
+          $(document).trigger($.Event('keydown', { key: `${weapon}`, which: 49, keyCode: 49 }))
+        } else {
+          this.game.pitchObject.rotation.x += x > 0 ? -step : step
+        }
+        break
+      }
+
+      case 'finish-center': {
+        const step = THREE.MathUtils.degToRad(5)
+        let x = this.game.pitchObject.rotation.x
+        x = THREE.MathUtils.euclideanModulo(x + Math.PI, Math.PI * 2) - Math.PI
+        if (Math.abs(x) <= step) {
+          this.game.pitchObject.rotation.x = 0
+          this.game.autoMovePlayerData = {
+            ...this.game.autoMovePlayerData,
+            mode: null
+          }
+          // FINISH TEXT + MUSIC
+          this.game.menu.pauseGameMusic()
+          this.game.sound.play(403, { volume: 1, loop: false })
+          this.game.finishGameInfoText = true
+        } else {
+          this.game.pitchObject.rotation.x += x > 0 ? -step : step
+        }
+        break
+      }
+
+      case 'y-bottom': {
+        this.game.move.active = false
+        if (document.pointerLockElement == this.game.canvas) document.exitPointerLock()
+
+        const target = THREE.MathUtils.degToRad(this.game.mouseMinPitchDefault)
+        const step = THREE.MathUtils.degToRad(5)
+
+        const x = this.game.pitchObject.rotation.x
+
+        if (Math.abs(x - target) <= step) {
+          this.game.pitchObject.rotation.x = target
+
+          this.game.autoMovePlayerData = {
+            ...this.game.autoMovePlayerData,
+            mode: 'teleport-black',
+            time: 0
+          }
+        } else {
+          this.game.pitchObject.rotation.x += x > target ? -step : step
+        }
+        break
+      }
+
+      case 'teleport-black': {
+        if (!this.game.autoMovePlayerData.teleported) {
+          $("#game-black-screen").show()
+
+          this.game.player.position.set(2.82, 0.05, 3.13)
+
+          this.game.autoMovePlayerData.teleported = true
+          this.game.autoMovePlayerData.time = 0
+        }
+
+        this.game.autoMovePlayerData.time += deltaTime
+
+        if (this.game.autoMovePlayerData.time >= 2000) {
+          $("#game-black-screen").hide()
+
+          this.game.autoMovePlayerData = {
+            ...this.game.autoMovePlayerData,
+            mode: 'teleport-center',
+            time: 0
+          }
+        }
+        break
+      }
+
+      case 'teleport-center': {
+        const target = 0
+        const step = THREE.MathUtils.degToRad(5)
+
+        const x = this.game.pitchObject.rotation.x
+
+        if (Math.abs(x - target) <= step) {
+          this.game.pitchObject.rotation.x = target
+
+          this.game.autoMovePlayerData = {
+            ...this.game.autoMovePlayerData,
+            mode: 'teleport-finish',
+            time: 0
+          }
+        } else {
+          this.game.pitchObject.rotation.x += x > target ? -step : step
+        }
+        break
+      }
+
+      case 'teleport-finish': {
+        this.game.autoMovePlayerData = {
+          ...this.game.autoMovePlayerData,
+          mode: null,
+          weapon: null,
+          handY: 0,
+          time: 0,
+          nextMode: null,
+          teleportActive: false,
+          teleported: false
+        }
+
+        this.game.move.speed = 0
+        this.game.move.push = false
+        this.game.move.active = true
+
+        this.game.menu.showGameMessage('What was that fog...? Something was wrong with it. I blacked out... Where the hell am I now?!')
+        break
+      }
+
+      case 'hand-down': {
+        this.game.autoMovePlayerData.time += deltaTime
+        const p = Math.min(this.game.autoMovePlayerData.time / this.heandChangeDuration, 1)
+        this.game.autoMovePlayerData.handY = -this.heandChangeDistance * p
+        if (p >= 1) {
+          this.game.gameplay.removeHeandLight()
+          this.game.playerMouse.selectedHeand = this.game.autoMovePlayerData.weapon
+
+          if (this.game.autoMovePlayerData.weapon == 0) {
+            this.game.playerMouse.mouseMaxPitch = this.game.mouseMaxPitchDefault
+            this.game.playerMouse.mouseMinPitch = this.game.mouseMinPitchDefault
+            $("#oil-container").hide()
+
+            const nextMode = this.game.autoMovePlayerData.nextMode
+
+            this.game.autoMovePlayerData = {
+              ...this.game.autoMovePlayerData,
+              mode: nextMode ?? null,
+              weapon: null,
+              handY: 0,
+              time: 0,
+              nextMode: null
+            }
+            return;
+          }
+
+          if (this.game.autoMovePlayerData.weapon == 1) {
+            this.game.playerMouse.mouseMaxPitch = 25
+            this.game.playerMouse.mouseMinPitch = -30
+            $("#oil-container").show()
+          } else {
+            this.game.playerMouse.mouseMaxPitch = this.game.mouseMaxPitchDefault
+            this.game.playerMouse.mouseMinPitch = this.game.mouseMinPitchDefault
+            $("#oil-container").hide()
+          }
+
+          this.game.autoMovePlayerData.mode = 'hand-up'
+          this.game.autoMovePlayerData.time = 0
+        }
+        break
+      }
+
+      case 'hand-up': {
+        this.game.autoMovePlayerData.time += deltaTime
+        const p = Math.min(this.game.autoMovePlayerData.time / this.heandChangeDuration, 1)
+        this.game.autoMovePlayerData.handY = -this.heandChangeDistance * (1 - p)
+        if (p >= 1) this.game.autoMovePlayerData = { mode: null, weapon: null, handY: 0, time: 0 };
+        break
+      }
+    }
+  }
+
+  refreshHeandLights() {
+    const oldLights = this.game.heandScene.children.filter(object => object.userData.heandWorldLight)
+
+    oldLights.forEach(light => {
+      this.game.heandScene.remove(light)
+    })
+
+    this.game.loadedLights.forEach(element => {
+      const source = element?.[1]
+      if (!source) return
+
+      const light = source.clone()
+      light.userData.heandWorldLight = true
+
+      this.game.heandScene.add(light)
+    })
+  }
+
+  lightVibration(amplitude, durationMs) {
+    const t = (Date.now() % durationMs) / durationMs
+    const angle = t * 2 * Math.PI
+    return Math.sin(angle) * (amplitude / 2)
+  }
+
+  setVisibleRecursive(node, visible) {
+    if (!node || typeof node !== 'object') return;
+    node.visible = visible
+
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) {
+        this.setVisibleRecursive(child, visible)
+      }
+    }
+  }
+
+  visibleOptionsBeingAnimationState(data) {
+    if (!data.visibleData || !data.selectedBeing?.beingParts) return;
+
+    const beingGroup = data.selectedBeing
+    let changed = false
+
+    for (const [id, value] of Object.entries(data.visibleData)) {
+      const part = beingGroup.beingParts.get(String(id))
+      if (!part) continue;
+
+      const visible = value.visible === true || value.visible === 1 || value.visible === '1' || value.visible === 'true'
+      if (part.visible === visible) continue;
+
+      part.visible = visible
+      changed = true
+    }
+
+    if (changed) this.game.loader.refreshBeingGeometryVisibility(beingGroup)
+  }
+
+  getArrayRandomId(idArray) {
+    if (!Array.isArray(idArray) || idArray.length == 0) return 100;
+    const randomIndex = Math.floor(Math.random() * idArray.length)
+    return idArray[randomIndex];
+  }
+
+  async updateBeings(deltaTime) {
+    for (let [id, beingGroup] of Object.entries(this.game.loadedBeings)) {
+      if (!beingGroup || beingGroup.active == false) continue
+
+      const beingId = Number(id)
+      const beingModell = this.game.beingsList[beingGroup.filename]
+      const beingConfigInfo = this.game.getBeingOptionsInfo(beingGroup)
+      const beingConfig = beingConfigInfo.options
+
+      const isEnemy = beingConfig.type == 'enemy'
+
+      // const canTakeDamage = isEnemy && beingGroup.damageState == true && beingGroup.waitDamage == null
+      const canTakeDamage = isEnemy && beingGroup.filename != 'ghost-2' && beingGroup.damageState == true && beingGroup.waitDamage == null
+
+      if (canTakeDamage) {
+        beingGroup.damageState = null
+        beingGroup.waitDamage = true
+
+        beingGroup.energy = beingGroup.energy - 1
+        // console.log('Energy: ', beingGroup.energy)
+
+        if (beingGroup.energy > 0) {
+          // DAMAGE
+          this.game.sound.play(this.getArrayRandomId(beingConfig.damageSounds), null, true, beingGroup)
+          beingGroup.animState = { type: 'DAMAGE', card: 0, cardframe: 0, cardsegment: 0 }
+
+          setTimeout(() => {
+            beingGroup.waitDamage = null
+            beingGroup.animState = {type: 'MOVE', card: 0, cardframe: 0,cardsegment: 0 }
+          }, 800)
+
+        } else {
+          // DIE
+          if (beingConfig.dieSounds) this.game.sound.play(this.getArrayRandomId(beingConfig.dieSounds), null, true, beingGroup);
+
+          beingGroup.dead = true
+          beingGroup.gravity = true
+          beingGroup.waitDamage = true
+
+          beingGroup.animState = {type: 'DIE', card: 0, cardframe: 0, cardsegment: 0 }
+        }
+      }
+
+      // ANIMATION
+      if (beingGroup.animationActive) {
+        beingGroup.animTime += deltaTime
+        if (beingGroup.animTime >= Number(beingGroup.speed)) {
+          beingGroup.animTime = 0
+          // console.log(beingGroup.id, beingGroup.filename, beingGroup.beingId, beingGroup.ratio, beingGroup.speed, beingGroup.energy, beingGroup.damage)
+          if (beingGroup.animState.type != 'none') {
+            beingGroup.animState = this.stepAnimState(beingGroup.animState, beingModell.animations)
+
+            const actualFrameData = this.game.deepCopy(this.game.beingsList[beingGroup.filename]?.data?.[beingGroup.animState.cardframe])
+
+            // IF DIE
+            if (beingGroup.animState.type == 'DIE' && beingGroup.animState.card == beingGroup.animState.maxcard && beingGroup.animState.cardsegment == beingGroup.animState.segmentlength - 1) {
+              beingGroup.animationActive = false
+              setTimeout(()=> {
+                this.removeBeing(beingGroup)
+              }, 3000)
+              continue;
+            }
+
+            const nextFrameData = this.game.beingsList[beingGroup.filename]?.data?.[beingGroup.animState.nextFrameIndex] ?? this.game.beingsList[beingGroup.filename]?.data?.[beingGroup.animState.firstCardFrame]
+
+            this.visibleOptionsBeingAnimationState({selectedBeing: this.game.loadedBeings[beingId], frameData: actualFrameData, visibleData: beingGroup.animState.visibledata})
+
+            if (actualFrameData && nextFrameData) {
+              let actualFrameDataDifference = actualFrameData.map(mesh => ({
+                id: mesh.id,
+                tris: mesh.tris.map(tri => ({
+                  id: tri.id,
+                  p: tri.p.map(pt => ({
+                    x: Number(pt.x),
+                    y: Number(pt.y),
+                    z: Number(pt.z),
+                  }))
+                }))
+              }))
+
+              actualFrameDataDifference = this.calcInterpolated(actualFrameDataDifference, nextFrameData, beingGroup.animState.segmentlength)
+
+              let interpolatedFrame
+              if (beingGroup.animState.cardsegment > 0) {
+                interpolatedFrame = this.game.deepCopy(actualFrameData)
+
+                if (beingGroup.animState.cardsegment != 0) {
+                  for (let row of interpolatedFrame) {
+                    if (row?.tris) {
+                      for (let tri of row.tris) {
+                        let tri2 = actualFrameDataDifference
+                          .flatMap(obj => obj.tris)
+                          .find(triangle => triangle.id == tri.id);
+                        if (tri2) {
+                          for (let n = 0; n < 3; n++) {
+                            tri.p[n].x = tri.p[n].x - (tri2.p[n].x * beingGroup.animState.cardsegment)
+                            tri.p[n].y = tri.p[n].y - (tri2.p[n].y * beingGroup.animState.cardsegment)
+                            tri.p[n].z = tri.p[n].z - (tri2.p[n].z * beingGroup.animState.cardsegment)
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+                this.syncBeingTrianglesPositions(beingGroup, interpolatedFrame)
+              }
+            }
+          }
+        }
+      }
+
+      // ROTATE + MOVE + ATTACK
+      if (beingGroup.animState.type != 'DAMAGE' && beingGroup.animState.type != 'DIE') {
+        // console.log(beingGroup.animState.type)
+
+        this.rotateAndMove(beingGroup, beingConfig)
+      }
+
+      // GRAVITY
+      if (beingGroup.gravity) {
+        this.applyGravity(beingGroup, beingId)
+        if (beingGroup.position.y < -1) beingGroup.position.set(-3, 2, beingGroup.position.z);
+      }
+
+      // WORLD MATRIX ELŐBB
+      beingGroup.updateMatrixWorld(true)
+
+      if (!beingGroup.noHitbox) {
+        // BOUNDING BOX INIT ÉS FRISSÍTÉS
+        if (!beingGroup.pervious && beingGroup.largestBoundingBox) {
+          if (!beingGroup.box) {
+            beingGroup.box = beingGroup.largestBoundingBox.clone()
+            this.game.boundingBoxes.push(beingGroup.box)
+
+            // HELPER
+            if (false) {
+              beingGroup.helper = new THREE.Box3Helper(beingGroup.box, new THREE.Color('#ffff00'))
+              this.game.scene.add(beingGroup.helper)
+            }
+          }
+
+          beingGroup.box.copy(beingGroup.largestBoundingBox)
+          beingGroup.box.applyMatrix4(beingGroup.matrixWorld)
+
+          if (beingGroup.helper) beingGroup.helper.box.copy(beingGroup.box)
+        }
+      }
+    }
+  }
+
+  removeBeing_old(beingGroup) {
+    if (!beingGroup) return
+
+    beingGroup.active = false
+    beingGroup.animationActive = false
+    beingGroup.apactive = false
+    beingGroup.pointData = null
+    beingGroup.animStep = null
+
+    if (beingGroup.helper) {
+      this.game.scene.remove(beingGroup.helper)
+      beingGroup.helper.geometry?.dispose?.()
+      beingGroup.helper.material?.dispose?.()
+      beingGroup.helper = null
+    }
+
+    if (beingGroup.box) {
+      this.game.boundingBoxes = this.game.boundingBoxes.filter(box => box !== beingGroup.box)
+      beingGroup.box = null
+    }
+
+    this.game.removeObjectOfMap(this.game.scene, beingGroup)
+
+    for (const [id, loadedBeing] of Object.entries(this.game.loadedBeings)) {
+      if (loadedBeing == beingGroup) {
+        delete this.game.loadedBeings[id]
+        break
+      }
+    }
+  }
+
+  removeBeing(beingGroup) {
+    if (!beingGroup) return;
+
+    this.game.stopBeingSound(beingGroup)
+
+    beingGroup.active = false
+    beingGroup.visible = false
+    beingGroup.animationActive = false
+    beingGroup.apactive = false
+    beingGroup.pointData = null
+    beingGroup.animStep = null
+
+    if (beingGroup.helper) {
+      this.game.scene.remove(beingGroup.helper)
+      beingGroup.helper.geometry?.dispose?.()
+      beingGroup.helper.material?.dispose?.()
+      beingGroup.helper = null
+    }
+
+    if (beingGroup.box) {
+      this.game.boundingBoxes = this.game.boundingBoxes.filter(box => box !== beingGroup.box)
+      beingGroup.box = null
+    }
+
+    this.game.removeObjectOfMap(this.game.scene, beingGroup)
+
+    for (const [id, loadedBeing] of Object.entries(this.game.loadedBeings)) {
+      if (loadedBeing == beingGroup) {
+        delete this.game.loadedBeings[id]
+        break
+      }
+    }
+  }
+
+  async updateHeand(deltaTime) {
+    for (let [id, heandGroup] of Object.entries(this.game.loadedHeands)) {
+      // SELECTED HEAND
+      if (id == this.game.playerMouse.selectedHeand) {
+        heandGroup.visible = true
+
+        const heandModell = this.game.heandsList[heandGroup.heandId]
+        if (!heandModell) continue
+
+        // INIT
+        if (typeof heandGroup.animTime != 'number') heandGroup.animTime = 0
+
+        // --- ATTACK LOGIC (HEAND 2) ---
+        if (id == 2) {
+          const attackAnimType = 'ATTACK'
+
+          // Akkor egyszer játszódjon le az animáció
+          if (this.game.playerMouse.playerAttack) {
+            if (!heandGroup.attackPlaying) {
+              heandGroup.attackPlaying = true
+              heandGroup.animTime = 0
+              heandGroup.animState = {
+                type: attackAnimType,
+                card: 0,
+                cardframe: 0,
+                cardsegment: 0
+              }
+            }
+          }
+          // Akkor ne játszódjon le az animáció csak az első frame eslő kocája legyen álladóan
+          else {
+            heandGroup.attackPlaying = false
+            heandGroup.animState = {
+              type: 'none',
+              card: 0,
+              cardframe: 0,
+              cardsegment: 0
+            }
+
+            const firstFrameData = this.game.deepCopy(heandModell?.data?.[0])
+            if (firstFrameData) this.syncTrianglesPositions(heandGroup, firstFrameData)
+          }
+        }
+        // --------------------------------
+
+        // ANIMATION TIMER
+        heandGroup.animTime += deltaTime
+
+        if (heandGroup.animTime >= Number(heandGroup.speed)) {
+          heandGroup.animTime = 0
+
+          if (heandGroup.animState.type != 'none') {
+            heandGroup.animState = this.stepAnimState(heandGroup.animState, heandModell.animations)
+
+            // HA LEFUTOTT AZ ATTACK ANIMÁCIÓ → LEÁLL
+            if (id == 2 &&heandGroup.attackPlaying && heandGroup.animState.card == heandGroup.animState.maxcard && heandGroup.animState.cardsegment == heandGroup.animState.segmentlength - 1) {
+              heandGroup.attackPlaying = false
+              this.game.playerMouse.playerAttack = false
+              return;
+            }
+
+            const actualFrameData = this.game.deepCopy(heandModell?.data?.[heandGroup.animState.cardframe])
+            const nextFrameData = heandModell?.data?.[heandGroup.animState.nextFrameIndex] ?? heandModell?.data?.[heandGroup.animState.firstCardFrame]
+
+            if (actualFrameData && nextFrameData) {
+              let actualFrameDataDifference = actualFrameData.map(mesh => ({
+                id: mesh.id,
+                tris: mesh.tris.map(tri => ({
+                  id: tri.id,
+                  p: tri.p.map(pt => ({
+                    x: Number(pt.x),
+                    y: Number(pt.y),
+                    z: Number(pt.z)
+                  }))
+                }))
+              }))
+
+              actualFrameDataDifference = this.calcInterpolated(actualFrameDataDifference, nextFrameData, heandGroup.animState.segmentlength)
+
+              let interpolatedFrame
+              if (heandGroup.animState.cardsegment > 0) {
+                interpolatedFrame = this.game.deepCopy(actualFrameData)
+
+                if (heandGroup.animState.cardsegment != 0) {
+                  for (let row of interpolatedFrame) {
+                    if (row?.tris) {
+                      for (let tri of row.tris) {
+                        let tri2 = actualFrameDataDifference
+                          .flatMap(obj => obj.tris)
+                          .find(triangle => triangle.id == tri.id)
+
+                        if (tri2) {
+                          for (let n = 0; n < 3; n++) {
+                            tri.p[n].x = tri.p[n].x - (tri2.p[n].x * heandGroup.animState.cardsegment)
+                            tri.p[n].y = tri.p[n].y - (tri2.p[n].y * heandGroup.animState.cardsegment)
+                            tri.p[n].z = tri.p[n].z - (tri2.p[n].z * heandGroup.animState.cardsegment)
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              } else interpolatedFrame = actualFrameData
+
+              this.syncTrianglesPositions(heandGroup, interpolatedFrame)
+            }
+          }
+        }
+
+        // végleges box újraszámolása
+        if (!heandGroup.box) heandGroup.box = new THREE.Box3()
+
+        // CAMERA WORLD ROTATION (yaw + pitch)
+        const camQuat = new THREE.Quaternion()
+        this.game.camera.getWorldQuaternion(camQuat)
+
+        // CAMERA WORLD POSITION
+        const camPos = new THREE.Vector3()
+        this.game.camera.getWorldPosition(camPos)
+
+        const heandConfig = this.game.config.heands.find(heand => heand.id == this.game.playerMouse.selectedHeand)
+        if (heandConfig) {
+          // MOD UP/DOWN LOOK HEAD POSITION
+          const yModifyToXaw = ((this.game.pitchObject.rotation._x + 1) / heandConfig.yRatio) * -1
+
+          const localOffset = new THREE.Vector3(heandConfig.xDistance, heandConfig.yDistance + yModifyToXaw + (this.game.autoMovePlayerData.handY ?? 0), -heandConfig.zDistance)
+          const worldPos = camPos.clone().add(localOffset.clone().applyQuaternion(camQuat))
+
+          // HEAND POSITION
+          heandGroup.position.copy(worldPos)
+
+          // FIX Y
+          if (heandConfig.tilt) {
+            const camEuler = new THREE.Euler().setFromQuaternion(camQuat, 'YXZ')
+            const yawOnlyQuat = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, camEuler.y, 0, 'YXZ'))
+            heandGroup.quaternion.copy(yawOnlyQuat)
+          } else {
+            heandGroup.quaternion.copy(camQuat)
+          }
+
+          // IF HAVE LIGHT
+          if (heandGroup.lights) {
+            if (!heandGroup.lightsGroup) {
+              heandGroup.lightsGroup = new THREE.Group()
+
+              heandGroup.lights.forEach(light => {
+                if (light.parent !== heandGroup) heandGroup.add(light)
+
+                const worldLight = light.clone()
+                heandGroup.lightsGroup.add(worldLight)
+              })
+
+              this.game.scene.add(heandGroup.lightsGroup)
+            }
+
+            const originalCamPos = new THREE.Vector3()
+            this.game.camera.getWorldPosition(originalCamPos)
+
+            const originalCamQuat = new THREE.Quaternion()
+            this.game.camera.getWorldQuaternion(originalCamQuat)
+
+            heandGroup.lightsGroup.position.copy(originalCamPos)
+            heandGroup.lightsGroup.quaternion.copy(originalCamQuat)
+          }
+
+          heandGroup.updateMatrixWorld(true)
+          heandGroup.box.setFromObject(heandGroup)
+        }
+      } else {
+        heandGroup.visible = false
+      }
+    }
+  }
+
+  warmupHeands() {
+    const heands = Object.values(this.game.loadedHeands).filter(Boolean)
+    const oldAutoClear = this.game.renderer.autoClear
+
+    // MINDEN KÉZ ELŐRE A HEAND SCENE-BE
+    heands.forEach(heand => {
+      if (heand.parent !== this.game.heandScene) {
+        this.game.heandScene.add(heand)
+      }
+
+      // KÉZ SAJÁT FÉNYE IS LEGYEN OTT MÁR BETÖLTÉSKOR
+      if (heand.lights) {
+        heand.lights.forEach(light => {
+          light.intensity = 0.3
+          if (light.parent !== heand) heand.add(light)
+        })
+      }
+
+      // BIZTOSAN RENDERELJE LE A GPU
+      heand.traverse(object => {
+        if (object.isMesh) object.frustumCulled = false
+      })
+
+      heand.visible = false
+    })
+
+    // LÁMPA FÉNY ELŐMELEGÍTÉSE A FŐ SCENE-BEN
+    const lampHeand = this.game.loadedHeands[1]
+    const lampLight = lampHeand?.lights?.[0]
+
+    if (lampLight) {
+      const warmupLight = lampLight.clone()
+
+      this.game.scene.add(warmupLight)
+      this.game.renderer.render(this.game.scene, this.game.camera)
+      this.game.scene.remove(warmupLight)
+    }
+
+    // EGYSZER MINDEN KÉZ LERENDERELÉSE
+    this.game.renderer.autoClear = false
+
+    heands.forEach(heand => {
+      heand.visible = true
+
+      this.game.renderer.clearDepth()
+      this.game.renderer.render(this.game.heandScene, this.game.camera)
+
+      heand.visible = false
+    })
+
+    this.game.renderer.autoClear = oldAutoClear
+
+    // AKTUÁLIS KÉZ VISSZA
+    const selectedHeand = this.game.loadedHeands[this.game.playerMouse.selectedHeand]
+    if (selectedHeand) selectedHeand.visible = true
+  }
+
+  removeHeandLight() {
+    const actHeand = this.game.loadedHeands[this.game.playerMouse.selectedHeand]
+    if (!actHeand?.lightsGroup) return
+
+    this.game.scene.remove(actHeand.lightsGroup)
+    actHeand.lightsGroup = null
+  }
+
+  stepAnimState(animState, modellAnimations) {
+    const animation = modellAnimations.find(anim => anim[0] == animState.type)
+    if (!animation) return animState;
+
+    const animationList = animation ? animation[1] : []
+
+    let card = animState.card
+    let cardsegment = animState.cardsegment
+    const segmentlength = parseInt(animationList[card]?.[1] ? animationList[card][1]  : 0);
+
+    cardsegment++
+    if (cardsegment == segmentlength) {
+      cardsegment = 0
+      card = (card + 1) % animationList.length
+    }
+
+    const cardframe = parseInt(animationList[card]?.[0] ? animationList[card][0] : 0);
+    // const maxcard = animationList > 0 ? animationList.length - 1 : 1;
+    const maxcard = animationList.length > 0 ? animationList.length - 1 : 0
+
+    const isLastCard = card == maxcard
+    const nextCard = isLastCard ? 0 : card + 1
+    const nextFrameIndex = parseInt(animationList?.[nextCard]?.[0])
+
+    const cardlength = animation[1].length
+
+    let visibledata = animation[2] ??= null;
+
+    const firstCardFrame = parseInt(animationList?.[0]?.[0] ?? 0)
+
+    return {
+      ...animState,
+      maxcard,
+      card,
+      cardlength,
+      cardframe,
+      cardsegment,
+      segmentlength,
+      nextFrameIndex,
+      visibledata,
+      firstCardFrame,
+    }
+  }
+
+  calcInterpolated(actualFrameDataDifference, nextFrameData, segmentlength) {
+    for (let row of actualFrameDataDifference) {
+      if (row?.tris) {
+        for (let tri of row.tris) {
+          let tri2 = nextFrameData.flatMap(obj => obj.tris).find(triangle => triangle.id == tri.id)
+          if (tri2) {
+            for (let n = 0; n < 3; n++) {
+              tri.p[n].x = (tri.p[n].x - tri2.p[n].x) / segmentlength
+              tri.p[n].y = (tri.p[n].y - tri2.p[n].y) / segmentlength
+              tri.p[n].z = (tri.p[n].z - tri2.p[n].z) / segmentlength
+            }
+          }
+        }
+      }
+    }
+    return actualFrameDataDifference;
+  }
+
+  syncBeingTrianglesPositions(group, data) {
+    if (!group?.beingMesh || !Array.isArray(data)) return;
+
+    const geometry = group.beingMesh.geometry
+    const position = geometry.getAttribute('position')
+
+    for (const mesh of data) {
+      const part = group.beingParts.get(String(mesh.id))
+      if (!part) continue;
+
+      for (const tri of mesh.tris) {
+        const vertexIndex = part.triangles.get(String(tri.id))
+        if (vertexIndex === undefined) continue;
+
+        for (let i = 0; i < 3; i++) {
+          const point = tri.p[i]
+          position.setXYZ(vertexIndex + i, point.x * group.ratio, point.y * group.ratio, point.z * group.ratio)
+        }
+      }
+    }
+
+    position.needsUpdate = true
+
+    geometry.computeVertexNormals()
+    geometry.computeBoundingBox()
+    geometry.computeBoundingSphere()
+  }
+
+  syncTrianglesPositions(group, data) {
+    if (!group || !Array.isArray(group.children)) return;
+    if (!Array.isArray(data)) return;
+
+    for (let m = 0; m < data.length; m++) {
+      const mesh = data[m]
+      const meshGroup = group.children[m]
+      if (!mesh || !meshGroup) continue;
+
+      const tris = mesh.tris || [];
+      const triMeshes = (meshGroup.children || [])
+
+      const count = Math.min(tris.length, triMeshes.length)
+      for (let t = 0; t < count; t++) {
+        const tri = tris[t]
+        const triangleMesh = triMeshes[t]
+        if (!triangleMesh || !triangleMesh.geometry) continue;
+
+        const geom = triangleMesh.geometry
+        const pos = geom.getAttribute('position')
+        if (!pos || pos.itemSize !== 3 || pos.count < 3) continue;
+
+        pos.setXYZ(0, tri.p[0].x * group.ratio, tri.p[0].y * group.ratio, tri.p[0].z * group.ratio)
+        pos.setXYZ(1, tri.p[1].x * group.ratio, tri.p[1].y * group.ratio, tri.p[1].z * group.ratio)
+        pos.setXYZ(2, tri.p[2].x * group.ratio, tri.p[2].y * group.ratio, tri.p[2].z * group.ratio)
+        pos.needsUpdate = true
+
+        // geom.computeBoundingBox?.()
+      }
+    }
+  }
+
+  rotateAndMove(beingGroup, options) {
+    if (options == null) options = {}
+
+    const ratio = Number(beingGroup.ratio ?? 1)
+    const ignoreMapCollision = beingGroup.filename == 'ghost-2' || beingGroup.filename == 'valet-a'
+
+    options.rotateOn ??= true
+    options.moveOn ??= true
+    options.moveOnY ??= true
+
+    const backMove = (options.backMove ?? 0.8)
+    const backAttack = (options.backAttack ?? 0.6)
+    const beingDistance = (options.beingDistance ?? 0.4)
+
+    // PLAYER CENTER (world)
+    let finishPosition = new THREE.Vector3()
+
+    // CHECK ANIMPOINT
+    let targetMode = null
+
+    if (beingGroup?.animationpoints) {
+      targetMode = 'animationpoints'
+      if (!beingGroup.apactive) return;
+
+      if (beingGroup.animStep == null) {
+        beingGroup.animStep = '0';
+        beingGroup.pointData = beingGroup.animationpoints?.[beingGroup.apname]?.[beingGroup.animStep] ?? null
+      }
+      if (!beingGroup.pointData) return;
+
+      finishPosition.set(beingGroup.pointData.x_pos, beingGroup.pointData.y_pos, beingGroup.pointData.z_pos)
+    } else {
+
+      targetMode = 'player'
+      this.game.player.getWorldPosition(finishPosition)
+    }
+
+    // IF NO ENEMY AND NO HAVE ANIMPOINTS GO RETURN
+    if (options.type !='enemy' && targetMode != 'animationpoints') return;  // !!
+
+    // HIT PLAYER
+    if (!this.game.playerDead && targetMode == 'player' && beingGroup.animState.type == 'ATTACK') this.game.modifyPlayerEnergy(beingGroup.damage);
+
+    // BEING CENTER (world)
+    const beingBox = new THREE.Box3().setFromObject(beingGroup)
+    const beingCenter = new THREE.Vector3()
+    beingBox.getCenter(beingCenter)
+
+    // --- DIRECTION VECTORS ---
+    const dirFull = finishPosition.clone().sub(beingCenter)
+    const dirFlat = dirFull.clone()
+    dirFlat.y = 0
+
+    if (dirFlat.lengthSq() > 0) dirFlat.normalize()
+    if (dirFull.lengthSq() > 0) dirFull.normalize()
+
+    // ROTATE SECTION
+    if (options.rotateOn) {
+      const targetAngle = Math.atan2(dirFlat.x, dirFlat.z)
+      const currentAngle = beingGroup.rotation.y
+
+      let angleDiff = targetAngle - currentAngle
+      angleDiff = Math.atan2(Math.sin(angleDiff), Math.cos(angleDiff))
+
+      if (Math.abs(angleDiff) > THREE.MathUtils.degToRad(1)) {
+        const step = THREE.MathUtils.degToRad(3)
+        const nextAngle = currentAngle + (angleDiff > 0 ? step : -step)
+
+        const originalAngle = beingGroup.rotation.y
+
+        beingGroup.rotation.y = nextAngle
+        beingGroup.updateMatrixWorld(true)
+
+        const testBox = new THREE.Box3().setFromObject(beingGroup)
+
+        const collision = this.checkCrash(testBox, beingGroup.beingId, true, ignoreMapCollision)
+
+        if (collision) {
+          beingGroup.rotation.y = originalAngle
+          beingGroup.updateMatrixWorld(true)
+        }
+      }
+    }
+
+    // CHECK DISTANCE (CENTER TO CENTER)
+    const distanceToTarget = beingCenter.distanceTo(finishPosition)
+
+    if (targetMode == 'player') {
+      // IF DIE
+      if (this.game.playerDead && beingGroup.animState.type == 'ATTACK') {
+        beingGroup.animState = {
+          type: 'MOVE',
+          card: 0,
+          cardframe: 0,
+          cardsegment: 0
+        }
+      }
+
+      // BACK TYPE TO MOVE
+      if (beingGroup.animState.type == 'ATTACK' && distanceToTarget >= backMove) { //(i) options
+        beingGroup.animState = {
+          type: 'MOVE',
+          card: 0,
+          cardframe: 0,
+          cardsegment: 0,
+        }
+      }
+
+      // BACK TYPE TO ATTACK
+      if (!this.game.playerDead && beingGroup.animState.type == 'MOVE' && distanceToTarget <= backAttack) { //(i) options
+        /*
+        if (options.attackSounds?.length) {
+          console.log('attack hang')
+
+          this.game.sound.play(this.getArrayRandomId(options.attackSounds), null, true, beingGroup)
+        }
+        */
+
+        beingGroup.animState = {
+          type: 'ATTACK',
+          card: 0,
+          cardframe: 0,
+          cardsegment: 0,
+        }
+      }
+
+      // ATTACK SOUND
+      if (beingGroup.animState.type == 'ATTACK' && options.attackSounds?.length) {
+        const attackSoundPlaying = beingGroup.attackSound?.parent != null
+
+        if (!attackSoundPlaying && !beingGroup.attackSoundLoading) {
+          beingGroup.attackSoundLoading = true
+
+          beingGroup.updateMatrixWorld(true)
+
+          const soundBox = new THREE.Box3().setFromObject(beingGroup)
+
+          if (!beingGroup.center) beingGroup.center = new THREE.Vector3()
+          soundBox.getCenter(beingGroup.center)
+
+          const soundId = this.getArrayRandomId(options.attackSounds)
+
+          this.game.sound.play(soundId, null, true, beingGroup).then(phantom => {
+            beingGroup.attackSound = phantom
+            beingGroup.attackSoundLoading = false
+          })
+        }
+      }
+    }
+
+    // MOVE SECTION
+    if (options.moveOn && beingGroup.animState.type != 'ATTACK' && (targetMode != 'player' || !this.game.playerDead)) {
+      const moveDir = options.moveOnY ? dirFull : dirFlat
+      const moveStep = moveDir.clone().multiplyScalar(beingGroup.speed / 1000)
+
+      const tempGroup = beingGroup.clone()
+      tempGroup.position.copy(beingGroup.position.clone().add(moveStep).add(new THREE.Vector3(0, this.game.gravityValue, 0)))
+      tempGroup.updateMatrixWorld(true)
+
+      const testBox = new THREE.Box3().setFromObject(tempGroup)
+      const collision = this.checkCrash(testBox, beingGroup.beingId, targetMode == 'animationpoints' ? false : true, ignoreMapCollision)
+
+      if (!collision) {
+        beingGroup.position.add(moveStep)
+
+        if (targetMode == 'player') {
+          beingGroup.position.add(new THREE.Vector3(moveStep.x, options.moveOnY ? moveStep.y : 0,moveStep.z))
+        } else if (targetMode == 'animationpoints') {
+          const tolerance = 0.1
+          const animPointsPositionData = beingGroup.pointData
+
+          let reached = true
+
+          if (animPointsPositionData.x_axis) {
+            if (Math.abs(beingCenter.x - finishPosition.x) > tolerance) reached = false
+          }
+
+          if (animPointsPositionData.y_axis) {
+            if (Math.abs(beingCenter.y - finishPosition.y) > tolerance) reached = false
+          }
+
+          if (animPointsPositionData.z_axis) {
+            if (Math.abs(beingCenter.z - finishPosition.z) > tolerance) reached = false
+          }
+
+          if (reached) {
+            beingGroup.position.copy(finishPosition)
+            beingGroup.animStep = beingGroup.animationpoints[beingGroup.apname][beingGroup.animStep].next
+
+            // POSITION HELPER
+            if (false) {
+              const geometry = new THREE.SphereGeometry(0.02, 8, 8)
+              const material = new THREE.MeshBasicMaterial({ color: 0xffff00 })
+              const helperSphere = new THREE.Mesh(geometry, material)
+              helperSphere.position.copy(finishPosition)
+              this.game.scene.add(helperSphere)
+            }
+
+            // END
+            if (!beingGroup.animStep) {
+              // beingGroup.animState.type = 'NONE'
+              beingGroup.apactive = false
+              beingGroup.pointData = null
+              beingGroup.animStep = null
+              return;
+            }
+
+            // END AND REMOVE
+            if (beingGroup.animStep == 'remove') {
+              beingGroup.animationActive = false
+              beingGroup.active = false
+              beingGroup.apactive = false
+              beingGroup.pointData = null
+              beingGroup.animStep = null
+              setTimeout(() => { this.removeBeing(beingGroup)}, 0)
+              return;
+            }
+
+            beingGroup.pointData = beingGroup.animationpoints[beingGroup.apname][beingGroup.animStep]
+
+            if (beingGroup.pointData?.sound) this.game.sound.play(beingGroup.pointData.sound, null, true, beingGroup)
+            if (beingGroup.pointData?.type) beingGroup.animState.type = beingGroup.pointData.type
+            return;
+          }
+        }
+
+      } else {
+        let moved = false
+
+        // X axis slide
+        if (moveStep.x !== 0) {
+          const stepX = new THREE.Vector3(moveStep.x * 4, 0, 0)
+          const tempX = beingGroup.clone()
+          tempX.position.copy(beingGroup.position.clone().add(stepX).add(new THREE.Vector3(0, this.game.gravityValue, 0)))
+          tempX.updateMatrixWorld(true)
+
+          const boxX = new THREE.Box3().setFromObject(tempX)
+          if (!this.checkCrash(boxX, beingGroup.beingId, true, ignoreMapCollision)) {
+            beingGroup.position.add(stepX)
+            moved = true
+          }
+        }
+
+        // Z axis slide
+        if (moveStep.z !== 0) {
+          const stepZ = new THREE.Vector3(0, 0, moveStep.z * 4)
+          const tempZ = beingGroup.clone()
+          tempZ.position.copy(beingGroup.position.clone().add(stepZ).add(new THREE.Vector3(0, this.game.gravityValue, 0)))
+          tempZ.updateMatrixWorld(true)
+
+          const boxZ = new THREE.Box3().setFromObject(tempZ)
+          if (!this.checkCrash(boxZ, beingGroup.beingId, true, ignoreMapCollision)) {
+            beingGroup.position.add(stepZ)
+            moved = true
+          }
+        }
+
+        // CHECK STAIRS MOVE
+        if (!moved && !options.moveOnY) {
+          const stepHeight = this.game.stepHeight
+          const tempGroup2 = tempGroup.clone()
+          tempGroup2.position.copy(beingGroup.position.clone().add(moveStep).add(new THREE.Vector3(0, stepHeight, 0)))
+          tempGroup2.updateMatrixWorld(true)
+
+          const testBox2 = new THREE.Box3().setFromObject(tempGroup2)
+          const collision2 = this.checkCrash(testBox2, beingGroup.beingId, false, ignoreMapCollision)
+          if (!collision2) beingGroup.position.add(moveStep).y += stepHeight
+        }
+      }
+    }
+  }
+
+  checkCrash(testBox, ignoreBeingId = null, ignorePlayer = false, ignoreMap = false) {
+    // PLAYER CHECK HIT
+    if (!ignorePlayer) {
+      const half = this.game.playerBoundingBox.clone()
+      half.y = 1
+
+      const playerCenter = this.game.player.position.clone()
+      const playerBox = new THREE.Box3(playerCenter.clone().sub(half), playerCenter.clone().add(half))
+
+      if (testBox.intersectsBox(playerBox)) return true;
+    }
+
+    // MAP CHECK HIT
+    if (!ignoreMap) {
+      for (const [key, loadedMesh] of Object.entries(this.game.loadedMeshs)) {
+        if (!loadedMesh) continue
+        if (loadedMesh.pervious) continue
+        if (!loadedMesh.box) continue
+
+        if (testBox.intersectsBox(loadedMesh.box)) return true;
+      }
+    }
+
+    // BEINGS CHECK HIT
+    for (const [beingId, beingGroup] of Object.entries(this.game.loadedBeings)) {
+      const id = Number(beingId)
+
+      if (id == ignoreBeingId) continue
+
+      if (beingGroup.box && testBox.intersectsBox(beingGroup.box)) return true;
+    }
+
+    return false;
+  }
+
+  getKnifeAttackData() {
+    const attackDistance = 0.3
+    const attackSize = new THREE.Vector3(0.3, 0.3, 0.3)
+
+    const cameraPos = new THREE.Vector3()
+    this.game.camera.getWorldPosition(cameraPos)
+
+    const direction = new THREE.Vector3()
+    this.game.camera.getWorldDirection(direction)
+
+    const hitPoint = cameraPos.clone().add(direction.clone().multiplyScalar(attackDistance))
+    const attackBox = new THREE.Box3().setFromCenterAndSize(hitPoint, attackSize)
+
+    return { attackDistance, attackSize, cameraPos, direction, hitPoint, attackBox }
+  }
+
+  boxDistance(boxA, boxB) {
+    const dx = Math.max(0, Math.max(boxA.min.x - boxB.max.x, boxB.min.x - boxA.max.x))
+    const dy = Math.max(0, Math.max(boxA.min.y - boxB.max.y, boxB.min.y - boxA.max.y))
+    const dz = Math.max(0, Math.max(boxA.min.z - boxB.max.z, boxB.min.z - boxA.max.z))
+
+    return Math.sqrt(dx * dx + dy * dy + dz * dz)
+  }
+
+  makeDebugLine(name, color) {
+    const geometry = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()])
+    const material = new THREE.LineBasicMaterial({ color: color })
+    const line = new THREE.Line(geometry, material)
+
+    line.name = name
+    this.game.scene.add(line)
+
+    return line
+  }
+
+  updateDebugLine(line, a, b) {
+    const position = line.geometry.getAttribute('position')
+
+    position.setXYZ(0, a.x, a.y, a.z)
+    position.setXYZ(1, b.x, b.y, b.z)
+    position.needsUpdate = true
+
+    line.geometry.computeBoundingSphere()
+  }
+
+  playerAttack_old() {
+    const attackDistance = 0.5
+
+    const cameraPos = new THREE.Vector3()
+    this.game.camera.getWorldPosition(cameraPos)
+
+    const direction = new THREE.Vector3()
+    this.game.camera.getWorldDirection(direction)
+
+    const hitPoint = cameraPos.clone().add(direction.multiplyScalar(attackDistance))
+
+    const attackBox = new THREE.Box3().setFromCenterAndSize(hitPoint, new THREE.Vector3(0.3, 0.3, 0.3))
+
+    // FOUND HIT BEING
+    for (const [id, beingGroup] of Object.entries(this.game.loadedBeings)) {
+      if (!beingGroup || beingGroup.active == false || beingGroup.energy <= 0) continue;
+
+      beingGroup.updateMatrixWorld(true)
+
+      const beingBox = beingGroup.box
+        ? beingGroup.box.clone()
+        : new THREE.Box3().setFromObject(beingGroup)
+
+      if (attackBox.intersectsBox(beingBox)) {
+        //const mapBeingData = this.game.map.beings.find(being => being.id == beingGroup.beingId)
+
+        beingGroup.damageState = true
+        return;
+      }
+    }
+  }
+
+  playerAttack() {
+    const playerPos = new THREE.Vector3()
+    this.game.camera.getWorldPosition(playerPos)
+
+    const forward = new THREE.Vector3()
+    this.game.camera.getWorldDirection(forward)
+
+    let bestHit = null
+
+    for (const [id, beingGroup] of Object.entries(this.game.loadedBeings)) {
+      if (!beingGroup || beingGroup.active == false || Number(beingGroup.energy) <= 0) continue
+
+      const beingConfig = this.game.getBeingOptions(beingGroup)
+      if (beingConfig.type != 'enemy') continue
+
+      const knifeRange = beingConfig.knifeRange ?? 1.1
+      const knifeAim = beingConfig.knifeAim ?? 0.35
+
+      beingGroup.updateMatrixWorld(true)
+
+      const beingBox = beingGroup.box ? beingGroup.box.clone() : new THREE.Box3().setFromObject(beingGroup)
+      const beingCenter = new THREE.Vector3()
+      beingBox.getCenter(beingCenter)
+
+      const toBeing = beingCenter.clone().sub(playerPos)
+      if (forward.y > 0 && toBeing.y < 0) continue
+
+      const distance = beingBox.distanceToPoint(playerPos)
+
+      if (toBeing.lengthSq() <= 0) continue
+
+      const directionToBeing = toBeing.normalize()
+      const aim = forward.dot(directionToBeing)
+
+      const hit = distance <= knifeRange && aim >= knifeAim
+
+      if (hit) {
+        if (!bestHit || distance < bestHit.distance) {
+          bestHit = { id, beingGroup, distance, aim }
+        }
+      }
+    }
+
+    if (bestHit) {
+      bestHit.beingGroup.damageState = true
+      return;
+    }
+  }
+
+  applyGravity(objectGroup, id = null) {
+    const newPos = objectGroup.position.clone()
+    newPos.y -= this.game.gravityValue
+
+    const tempGroup = objectGroup.clone()
+    tempGroup.position.copy(newPos)
+    tempGroup.updateMatrixWorld(true)
+
+    const testBox = new THREE.Box3().setFromObject(tempGroup)
+
+    // CHECK CRASH
+    const collision = this.checkCrash(testBox, id, objectGroup.dead == true)
+
+    if (!collision) objectGroup.position.copy(newPos)
+
+    objectGroup.updateMatrixWorld(true)
+
+    if (objectGroup.box) {
+      objectGroup.box.setFromObject(objectGroup)
+
+      if (objectGroup.helper) {
+        objectGroup.helper.box.copy(objectGroup.box)
+      }
+    }
+  }
+
+  async startActions_old(deltaTime) {
+    this.game.map.actionelements.forEach(action => {
+      // ALL AUTO ACTIONS
+      if (action[1].conditions.click == 'auto') {
+        const meshGroup = action[0]
+        const children = meshGroup.children
+        if (!children.length) return
+
+        const firstMesh = children[0]
+        firstMesh.geometry.computeBoundingBox()
+        const boundingBox = firstMesh.geometry.boundingBox.clone()
+
+        const center = new THREE.Vector3()
+        boundingBox.getCenter(center)
+        firstMesh.localToWorld(center)
+
+        const cameraPos = new THREE.Vector3()
+        this.game.camera.getWorldPosition(cameraPos)
+
+        const direction = center.clone().sub(cameraPos).normalize()
+        const raycaster = new THREE.Raycaster()
+        raycaster.set(cameraPos, direction)
+        const intersects = raycaster.intersectObjects(children, true)
+
+        if (intersects.length > 0) {
+          // NO CLICK ACTIONS CHECK
+          this.checkActions(deltaTime, 'noclick', action, intersects[0].distance)
+        }
+      }
+    });
+  }
+
+  async startActions(deltaTime) {
+    const cameraPos = new THREE.Vector3()
+    this.game.camera.getWorldPosition(cameraPos)
+
+    this.game.map.actionelements.forEach(action => {
+      const clickType = action[1].conditions.click
+      if (clickType != 'auto' && clickType != 'autoonce') return;
+      if (clickType == 'autoonce' && action[1].autoOnceDone) return;
+
+      const meshGroup = action[0]
+      if (!meshGroup) return;
+
+      const box = new THREE.Box3().setFromObject(meshGroup)
+      if (box.isEmpty()) return;
+
+      const distance = box.distanceToPoint(cameraPos)
+
+      this.checkActions(deltaTime, 'noclick', action, distance)
+    })
+  }
+
+  makeAutoActionSphereHelper(action, box, distance) { // !!! Majd törölni
+    if (!action || !action[1]?.conditions || !this.game.scene) return
+
+    const meshGroup = action[0]
+    const actionData = action[1]
+    const helperName = `auto-action-sphere-${actionData.id}`
+
+    const center = new THREE.Vector3()
+    box.getCenter(center)
+
+    const radius = Number(actionData.conditions.distance_far ?? 0)
+    if (!radius) return
+
+    let helper = this.game.scene.getObjectByName(helperName)
+
+    if (!helper) {
+      const geometry = new THREE.SphereGeometry(radius, 24, 12)
+      const material = new THREE.MeshBasicMaterial({ color: 0x00ffff, wireframe: true, transparent: true, opacity: 0.35, depthTest: false })
+      helper = new THREE.Mesh(geometry, material)
+      helper.name = helperName
+      helper.renderOrder = 999
+      this.game.scene.add(helper)
+
+      const centerGeometry = new THREE.SphereGeometry(0.05, 8, 8)
+      const centerMaterial = new THREE.MeshBasicMaterial({ color: 0xff0000, depthTest: false })
+      const centerHelper = new THREE.Mesh(centerGeometry, centerMaterial)
+      centerHelper.name = `${helperName}-center`
+      centerHelper.renderOrder = 1000
+      helper.add(centerHelper)
+    }
+
+    helper.position.copy(center)
+
+    const scale = radius / helper.geometry.parameters.radius
+    helper.scale.set(scale, scale, scale)
+
+    helper.visible = true
+    helper.userData.distance = distance
+    helper.userData.distanceNear = actionData.conditions.distance_near
+    helper.userData.distanceFar = actionData.conditions.distance_far
+    helper.userData.meshName = meshGroup?.name
+  }
+
+  async checkActions(deltaTime, type, actions, distance) {
+    if (actions[1].protectedDone) return; // REMAINING
+      if (type == 'click' && this.isOneShotClickDone(actions[1])) return;
+    // MAKE USEDOBJECTS ARRAY
+    if (typeof actions[1].conditions.usedobjects == 'undefined') actions[1].conditions.usedobjects = []
+
+    // CHECK DISTANCES
+    if (!(distance >= actions[1].conditions.distance_near && distance < actions[1].conditions.distance_far)) {
+      // REMOVE PLAYING SOUND
+      if (actions[0].endFunction && actions[0].playSound) {
+        let phantom = actions[0].playSound
+        let audio = phantom.children[0]
+        if (audio && audio.source) {
+          audio.stop();
+          actions[0].playSound = null
+          actions[0].endFunction = null
+        }
+      }
+      return;
+    }
+
+    // CHECK USER CLICK TYPE
+    if (type == 'click' && this.game.currentState == 'game') {
+      // EXCEPTION MESSAGES
+      const objId = this.game.playerMouse.selectedObject?.objId
+      const actionId = actions[1].id
+      if (objId != null && actionId != null) {
+        // console.log('objId: ', objId); console.log('actionId: ', actionId);
+        const found = this.game.config.actionmessages.find(item => item.object_id == objId && item.action_id == actionId)
+        if (found) {
+          this.makeActionObjectsMessageElement({type: 'actionmessage', actionText: found.message})
+          return;
+        }
+      }
+      // CHECK OBJECTS
+      if (actions[1].conditions.success) {
+        // TASK COMPLETTED
+        // this.makeActionObjectsMessageElement({type: 'actionmessage', actionText: actions[1].conditions.success_text})
+      } else if (actions[1].conditions.issetobjects.length == 0 && this.game.playerMouse.selectedObject !== null) {
+        // OBJECT IS IN HAND, BUT ACTION DOESN’T HAVE ISSETOBJECT ARRAY
+        this.makeActionObjectsMessageElement({type: 'cantuse', cantUseObject: this.game.playerMouse.selectedObject.name})
+        return;
+      } else if (actions[1].conditions.issetobjects.length > 0 && !this.game.playerMouse.selectedObject) {
+        // ACTION HAVE ISSETOBJECT DOESN’T HAVE IN HEAND
+        const objects = actions[1].conditions.issetobjects.map(x => [this.game.objectsList[x].name, actions[1].conditions.usedobjects.includes(x)])
+        let listElements = this.makeActionObjectsMessageElement({type: 'list', objects: objects})
+        let sendText = (this.game.menu.options.hints) ? actions[1].conditions.failed_text + listElements : actions[1].conditions.failed_text;
+        this.makeActionObjectsMessageElement({type: 'actionmessage', actionText: sendText})
+        return;
+      } else if (actions[1].conditions.issetobjects.length > 0 && this.game.playerMouse.selectedObject) {
+        // HAVE ISSETOBJECT AND HAVE OBJECT IN HEAND
+        let usedObjectName = null
+        // PUSH OBJECT ID
+        if (actions[1].conditions.issetobjects.includes(this.game.playerMouse.selectedObject.objId) && !actions[1].conditions.usedobjects.includes(this.game.playerMouse.selectedObject.objId)) {
+          actions[1].conditions.usedobjects.push(this.game.playerMouse.selectedObject.objId)
+          usedObjectName = this.game.playerMouse.selectedObject.name
+          // IF NOT PROTECTED DELETE OBJECT FROM INVENTORY
+          const isProtected = this.game.playerProtectedObjects.includes(this.game.playerMouse.selectedObject.objId)
+          if (!isProtected) {
+            // DELETE OBJECT FROM INVENTORY
+            this.game.playerObjects = this.game.playerObjects.filter(obj => obj !== this.game.playerMouse.selectedObject.objId)
+            this.game.inventory.inventoryMenu.reloadInventory = true
+            // REFRESH INVENTORY
+            this.game.inventory.inventoryMenu.inventoryStartIndex = 0
+            this.game.inventory.inventoryMenu.inventoryPosition = 0
+            this.game.inventory.inventoryMenu.reloadInventory = true
+            $('#arrow-up').trigger('click')
+            $("#inventory-item-text-container .item-text-container").removeClass("text-hover text-selected").eq(0).addClass("text-hover")
+          }
+        }
+        // CHECK EXACT MATCH
+        const success = actions[1].conditions.issetobjects.length == actions[1].conditions.usedobjects.length && actions[1].conditions.issetobjects.every(x => actions[1].conditions.usedobjects.includes(x))
+        if (success) {
+          // COMPLETT ACTION OBJECTS
+          actions[1].conditions.success = true
+          this.makeActionObjectsMessageElement({type: 'actionmessage', actionText: actions[1].conditions.success_text})
+        } else {
+          // MISSING ACTION OBJECTS
+          const objects = actions[1].conditions.issetobjects.map(x => [this.game.objectsList[x].name, actions[1].conditions.usedobjects.includes(x)])
+          let listElements = this.makeActionObjectsMessageElement({type: 'list', objects: objects})
+          if (this.game.menu.options.hints) {
+            usedObjectName
+            ? this.makeActionObjectsMessageElement({type: 'use', useObject: usedObjectName, listElements: listElements})
+            : this.makeActionObjectsMessageElement({type: 'actionmessage', actionText: actions[1].conditions.failed_text + listElements})
+            return;
+          } else {
+            this.makeActionObjectsMessageElement({type: 'actionmessage', actionText: actions[1].conditions.failed_text})
+            return;
+          }
+        }
+      }
+    }
+
+    // CHECK NOCLICK TYPE
+    if (type == 'noclick') {
+      // CHECK OBJECTS
+      if (actions[1].conditions.issetobjects.length > 0 && !this.game.checkPlayerObject(actions[1].conditions.issetobjects)) return;
+    }
+
+    if (!this.game.playerMouse.cigarette && actions[1].events.some(event => event.moveactions.some(fx => [67, 102].includes(Number(fx[1]))))) {
+      this.game.playerMouse.cigarette = true
+      $("#weapon3-selector").show()
+    }
+
+    // CHECK ONE SHOT CLICK ACTION
+    if (type == 'click') {
+      const oneShotClickActions = this.game.config.oneShotClickActions ?? []
+      if (oneShotClickActions.includes(Number(actions[1].id))) actions[1].oneShotClickDone = true
+    }
+
+    // AUTO ONCE COMPLETED
+    if (actions[1].conditions.click == 'autoonce') actions[1].autoOnceDone = true;
+
+    // START EVENTS
+    for(const event of actions[1].events) {
+      // ACTION
+      var oncePlayEvent = async () => {
+        // console.log('Start settimeout: '+ event.name)  // ?? EVENT NAME
+        event.timeout = setTimeout(async() => {
+          // EVENT CHECKS
+          // ---
+          // SOUND FX
+          if (event.playsounds.length > 0) {
+            for (const soundId of event.playsounds) {
+              // NO CLICK SOUND PLAYING ONLY ONE TIME
+              (async () => {
+                if (actions[1].conditions.click == 'autoonce') {
+                  await this.game.sound.play(soundId, {loop: false}, true, actions[0])
+                } else if (type == 'noclick') {
+                  if (!actions[0].endFunction) {
+                    actions[0].endFunction = true
+
+                    actions[0].updateMatrixWorld(true)
+                    const phantom = await this.game.sound.play(soundId, {loop: true}, true, actions[0])
+
+                    actions[0].playSound = phantom
+                    let audio = phantom.children[0]
+
+                    if (audio && audio.source) {
+                      const endFunction = () => {
+                        audio.stop()
+                        audio.disconnect()
+                        if (phantom.parent) phantom.parent.remove(phantom)
+
+                        actions[0].playSound = null
+                        actions[0].endFunction = null
+                      }
+
+                      audio.source.onended = endFunction
+                      actions[0].endFunction = endFunction
+                    }
+                  }
+                } else {
+                  const loadedSounds = this.game.loadedSounds.find(obj => obj.id == soundId)
+                  if (loadedSounds) {
+                    actions[0].actionSoundsPlaying ??= new Set()
+
+                    if (actions[0].actionSoundsPlaying.has(soundId)) return;
+
+                    actions[0].actionSoundsPlaying.add(soundId)
+
+                    const phantom = await this.game.sound.play(loadedSounds.id, null, true, actions[0])
+                    const audio = phantom?.children?.[0]
+
+                    if (!audio) {
+                      actions[0].actionSoundsPlaying.delete(soundId)
+                      return;
+                    }
+
+                    const originalOnEnded = audio.onEnded
+
+                    audio.onEnded = () => {
+                      originalOnEnded?.()
+                      actions[0].actionSoundsPlaying.delete(soundId)
+                    }
+                  }
+                }
+              })();
+            }
+          }
+
+          // EVENT CHECK ADD OBJECTS
+          if (event.addobjects.length > 0) {
+            for (const addObjectId of event.addobjects) {
+              // ADD OBJECT
+              await this.game.inventory.addObjectToFront(addObjectId)
+            }
+
+            const protectedPickupMesh = this.game.config.protectedPickupMash ?? []
+            const skipDelete = actions[1].conditions.issetobjects.some(id => protectedPickupMesh.includes(id))
+
+            if (!skipDelete) {
+              // REMOVE THREE OBJECT
+              actions[0].visible = false
+              let mapData = this.game.map.data.find(data => data.name == actions[0].name)
+              if (mapData) mapData.pickuped = true;
+              this.game.removeObjectOfMap(this.game.scene, actions[0])
+            } else {
+              actions[1].protectedDone = true
+            }
+          }
+
+          // MOVE FX
+          if (event.moveactions.length > 0) {
+            for (const fx of event.moveactions) {
+              let mesh = this.game.loadedMeshs[parseInt(fx[0])]
+              let fxData = this.game.config.movefx.find(fxpc => fxpc.id == parseInt(fx[1]))
+              if (mesh && fxData) this.moveFx(deltaTime, event.id, mesh, fxData);
+            }
+          }
+
+          // LIGHT FX
+          if (event.lightfx.length > 0) {
+            for (const fx of event.lightfx) {
+              let light = this.game.loadedLights[parseInt(fx[0])]?.[1] != null ? this.game.loadedLights[parseInt(fx[0])][1] : null;
+              let fxData = this.game.config.lightfx.find(lfx => lfx.id == parseInt(fx[1]))
+              if (light && fxData) this.lightFx(event.id, light, fxData, fx[0])
+            }
+          }
+
+          // BEING FX
+          if (event.beingfx.length > 0) {
+            for (const fx of event.beingfx) {
+              let being = this.game.loadedBeings[parseInt(fx[0])]
+              let fxData = this.game.config.beingfx.find(fxbeing => fxbeing.id == parseInt(fx[1]))
+              if (being && fxData) this.beingFx(deltaTime, event.id, being, fxData);
+            }
+          }
+
+          clearTimeout(event.timeout)
+          event.timeout = null
+
+        }, parseInt(event.timer))
+      }
+
+      // START
+
+      // CHECK INTERVAL
+      if (event.interval[0]) {
+        event.setIntervalCounter = 1;
+        const playIntervalEvents = async () => {
+          while (event.setIntervalCounter <= event.interval[1]) {
+            await oncePlayEvent()
+            await new Promise(resolve => setTimeout(resolve, parseInt(event.timer)))
+            event.setIntervalCounter++
+          }
+        }
+        playIntervalEvents()
+      } else {
+        await oncePlayEvent()
+      }
+    }
+  }
+
+  makeActionObjectsMessageElement({type: type, objects: objects, cantUseObject: cantUseObject, useObject: useObject, actionText, listElements: listElements}) {
+    const removeCursor = () => {
+      // REMOVE SELECTED OBJECT AND CURSOR
+      this.game.playerMouse.selectedObject = null
+      $('#cursor-text-box').hide().html('')
+      this.game.input.getActualCursor()
+    }
+
+    this.game.sound.play(300 /* click1 */, { volume: 0.1, loop: false })
+
+    switch(type) {
+      case "list":
+        let elements = ``;
+        objects.forEach(object => {
+          elements += `
+          <div class="text-center">
+            <span class="${object[1] ? 'check-mark' : 'error-mark'}"></span> <span class="text-white">${object[0]}</span>
+          </div>`;
+        });
+        return elements;
+      case "use":
+        let message = `<div class="text-center">You was used the <strong class="text-white">${useObject}</strong> here!<br>${this.game.menu.options.hints ? 'You neaded objects:' : ''}</div>`
+        if (this.game.menu.options.hints) message += listElements
+        this.game.menu.showGameMessage(message)
+      break
+      case "cantuse":
+        this.game.menu.showGameMessage(`You can't use the ${cantUseObject} here!`)
+        removeCursor()
+      break
+      case "actionmessage":
+        this.game.menu.showGameMessage(actionText)
+        removeCursor()
+      break
+    }
+  }
+
+  // SCENE FX
+
+  //** ACTION FXS */
+
+  // LIGHT FX
+  lightFx(eventId, light, data, lightId) {
+    const stateKey = `${eventId}_${lightId}`
+
+    function getDefaultLightStates(data, light) {
+      data[stateKey] = {}
+      data[stateKey].state = light.active
+      data[stateKey].save_color = light.defaultValues.color
+      data[stateKey].save_distance = light.defaultValues.distance
+      data[stateKey].save_intensity = light.defaultValues.intensity
+    }
+
+    switch(data.id) {
+      // RANDOM COLOR 100ms
+      case 0:
+        if (!(light instanceof THREE.PointLight)) return
+
+        setTimeout(() => {
+          const randomColor = new THREE.Color(Math.random(), Math.random(), Math.random())
+          light.color = randomColor
+
+          this.refreshHeandLights()
+        }, data.time)
+      break
+
+      // TURN OFF LIGHT / ON
+      case 1:
+        if (data[stateKey] == null) getDefaultLightStates(data, light)
+
+        if (light.active) {
+          data[stateKey].save_color = light.color.getHexString()
+          data[stateKey].save_distance = light.distance
+          data[stateKey].save_intensity = light.intensity
+
+          // BLACK
+          light.color = new THREE.Color(0, 0, 0)
+          light.distance = 0
+          light.intensity = 0
+          light.active = false
+
+          data[stateKey].state = false
+        } else {
+          light.color = new THREE.Color(`#${data[stateKey].save_color}`)
+          light.distance = data[stateKey].save_distance
+          light.intensity = data[stateKey].save_intensity
+          light.active = true
+
+          data[stateKey].state = true
+        }
+
+        this.refreshHeandLights()
+      break
+
+      // TURN ON LIGHT
+      case 2:
+        if (data[stateKey] == null) getDefaultLightStates(data, light);
+
+        data[stateKey].state = true
+
+        // console.log('ON', eventId)
+        light.color = new THREE.Color(`#${data[stateKey].save_color}`)
+        light.distance = data[stateKey].save_distance
+        light.intensity = data[stateKey].save_intensity
+        light.active = true
+
+        this.refreshHeandLights()
+      break
+
+      // TURN OFF LIGHT
+      case 3:
+        if (data[stateKey] == null) getDefaultLightStates(data, light);
+
+        data[stateKey].state = false
+
+        // console.log('OFF', eventId)
+        if (light.active) {
+          data[stateKey].save_color = light.color.getHexString()
+          data[stateKey].save_distance = light.distance
+          data[stateKey].save_intensity = light.intensity
+        }
+        // BLACK
+        light.color = new THREE.Color(0, 0, 0)
+        light.distance = 0
+        light.intensity = 0
+        light.active = false
+
+        this.refreshHeandLights()
+      break
+
+      // RANDOM RED COLOR 100ms
+      case 4:
+        if (!(light instanceof THREE.PointLight)) return
+
+        setTimeout(() => {
+          const randomRedColor = new THREE.Color()
+          randomRedColor.setHSL(Math.random() * 0.04, Math.random(), 0.15 + Math.random() * 0.45)
+          light.color = randomRedColor
+
+          this.refreshHeandLights()
+        }, data.time)
+      break
+
+      // RED COLOR 1
+      case 10:
+        if (!(light instanceof THREE.PointLight)) return
+
+        setTimeout(() => {
+          light.color = new THREE.Color(135 / 255, 15 / 255, 0)
+          light.distance = 1
+          light.intensity = 0.2
+
+          this.refreshHeandLights()
+        }, data.time)
+      break
+
+      // GREEN COLOR 1
+      case 15:
+        if (!(light instanceof THREE.PointLight)) return
+
+        setTimeout(() => {
+          light.color = new THREE.Color(0, 255 / 255, 0)
+
+          this.refreshHeandLights()
+        }, data.time)
+      break
+
+      // BLUE COLOR 1
+      case 20:
+        if (!(light instanceof THREE.PointLight)) return
+
+        setTimeout(() => {
+          light.color = new THREE.Color(0, 0, 255 / 255)
+
+          this.refreshHeandLights()
+        }, data.time)
+      break
+    }
+  }
+
+  // MOVE FX
+  moveFx(deltaTime, eventId, mesh, data) {
+    switch(data.id) {
+      //  Open-1 (fridge) x:min y:min z:max
+      case 0:
+        if (!data[eventId]) {
+          data[eventId] = []
+          data[eventId] = {
+            meshId: mesh.objId,
+            meshName: mesh.name,
+            state: false,
+            min: 0,
+            max: 90,
+            value: 0,
+            waiting: 20,
+            valueAdd: null,
+            addedStep: 0.025,
+            addedValue: null,
+            offsetTypeX: 'min',
+            offsetTypeY: 'min',
+            offsetTypeZ: 'max',
+            axis: 'y',
+          }
+        }
+        this.openFx(deltaTime, data[eventId], mesh)
+        break
+
+      // Open-2 (doorA) PULL x:min y:min z:min
+      case 1:
+        if (!data[eventId]) {
+          data[eventId] = []
+          data[eventId] = {
+            meshId: mesh.objId,
+            meshName: mesh.name,
+            state: false,
+            min: 0,
+            max: 64,
+            value: 0,
+            waiting: 20,
+            valueAdd: null,
+            addedStep: 0.025,
+            addedValue: null,
+            offsetTypeX: 'min',
+            offsetTypeY: 'min',
+            offsetTypeZ: 'min',
+            axis: 'y',
+          }
+        }
+        this.openFx(deltaTime, data[eventId], mesh)
+      break
+
+      // Open-3 (doorA) PUSH x:min y:max z:max
+      case 2:
+        if (!data[eventId]) {
+          data[eventId] = []
+          data[eventId] = {
+            meshId: mesh.objId,
+            meshName: mesh.name,
+            state: false,
+            min: 0,
+            max: 64,
+            value: 0,
+            waiting: 20,
+            valueAdd: null,
+            addedStep: -0.025,
+            addedValue: null,
+            offsetTypeX: 'min',
+            offsetTypeY: 'max',
+            offsetTypeZ: 'max',
+            axis: 'y',
+          }
+        }
+        this.openFx(deltaTime, data[eventId], mesh)
+      break
+
+      // Open-4 (doorB) PULL 90 deg x:min y:max z:min
+      case 3:
+        if (!data[eventId]) {
+          data[eventId] = {
+            meshId: mesh.objId,
+            meshName: mesh.name,
+            state: false,
+            min: 0,
+            max: 64,
+            value: 0,
+            waiting: 20,
+            valueAdd: null,
+            addedStep: -0.025,
+            addedValue: null,
+            offsetTypeX: 'min',
+            offsetTypeY: 'max',
+            offsetTypeZ: 'min',
+            axis: 'y',
+          }
+        }
+        this.openFx(deltaTime, data[eventId], mesh)
+      break
+
+      // Open-5 (doorB) PUSH 90 deg x:max y:min z:min"
+      case 4:
+        if (!data[eventId]) {
+          data[eventId] = {
+            meshId: mesh.objId,
+            meshName: mesh.name,
+            state: false,
+            min: 0,
+            max: 64,
+            value: 0,
+            waiting: 20,
+            valueAdd: null,
+            addedStep: 0.025,
+            addedValue: null,
+            offsetTypeX: 'max',
+            offsetTypeY: 'min',
+            offsetTypeZ: 'min',
+            axis: 'y',
+          }
+        }
+        this.openFx(deltaTime, data[eventId], mesh)
+      break
+
+      // Open-6 (floor-door) x:min y:max z:min
+      case 5:
+        if (!data[eventId]) {
+          data[eventId] = {
+            meshId: mesh.objId,
+            meshName: mesh.name,
+            state: false,
+            min: 0,
+            max: 64,
+            value: 0,
+            waiting: 20,
+            valueAdd: null,
+            addedStep: 0.025,
+            addedValue: null,
+            offsetTypeX: 'min',
+            offsetTypeY: 'max',
+            offsetTypeZ: 'min',
+            axis: 'z',
+          }
+        }
+        this.openFx(deltaTime, data[eventId], mesh)
+      break
+
+      // Open-7 (cheast-box) x:min y:min z:max
+      case 6:
+        if (!data[eventId]) {
+          data[eventId] = {
+            meshId: mesh.objId,
+            meshName: mesh.name,
+            state: false,
+            min: 0,
+            max: 64,
+            value: 0,
+            waiting: 20,
+            valueAdd: null,
+            addedStep: 0.025,
+            addedValue: null,
+            offsetTypeX: 'min',
+            offsetTypeY: 'min',
+            offsetTypeZ: 'max',
+            axis: 'x',
+          }
+        }
+        this.openFx(deltaTime, data[eventId], mesh)
+      break
+
+      // Open-8 (wc-board) x:max y:min z:min
+      case 7:
+        if (!data[eventId]) {
+          data[eventId] = {
+            meshId: mesh.objId,
+            meshName: mesh.name,
+            state: false,
+            min: 0,
+            max: 64,
+            value: 0,
+            waiting: 20,
+            valueAdd: null,
+            addedStep: -0.025,
+            addedValue: null,
+            offsetTypeX: 'max',
+            offsetTypeY: 'min',
+            offsetTypeZ: 'min',
+            axis: 'z',
+          }
+        }
+        this.openFx(deltaTime, data[eventId], mesh)
+      break
+
+      // Open-9 Z (wc-board) x:max y:max z:min
+      case 8:
+        if (!data[eventId]) {
+          data[eventId] = {
+            meshId: mesh.objId,
+            meshName: mesh.name,
+            state: false,
+            min: 0,
+            max: 64,
+            value: 0,
+            waiting: 20,
+            valueAdd: null,
+            addedStep: 0.025,
+            addedValue: null,
+            offsetTypeX: 'max',
+            offsetTypeY: 'max',
+            offsetTypeZ: 'min',
+            axis: 'z',
+          }
+        }
+        // ONLY OPEN
+        if (data[eventId].state == true) return;
+
+        this.openFx(deltaTime, data[eventId], mesh)
+      break
+
+      // Open-4/2 (doorB) PULL 90 deg x:max y:max z:min
+      case 9:
+        if (!data[eventId]) {
+          data[eventId] = {
+            meshId: mesh.objId,
+            meshName: mesh.name,
+            state: false,
+            min: 0,
+            max: 64,
+            value: 0,
+            waiting: 20,
+            valueAdd: null,
+            addedStep: 0.025,
+            addedValue: null,
+            offsetTypeX: 'max',
+            offsetTypeY: 'max',
+            offsetTypeZ: 'min',
+            axis: 'y',
+          }
+        }
+        this.openFx(deltaTime, data[eventId], mesh)
+      break
+
+      // Open-9 (Secret-cabinet-up-open) x:max y:min z:min
+      case 22:
+        if (!data[eventId]) {
+          data[eventId] = {
+            meshId: mesh.objId,
+            meshName: mesh.name,
+            state: false,
+            min: 0,
+            max: 64,
+            value: 0,
+            waiting: 20,
+            valueAdd: null,
+            addedStep: -0.025,
+            addedValue: null,
+            offsetTypeX: 'max',
+            offsetTypeY: 'max',
+            offsetTypeZ: 'max',
+            axis: 'z',
+          }
+        }
+        // ONLY OPEN
+        this.openFx(deltaTime, data[eventId], mesh)
+      break
+
+      // SWITCH TEXTURE CHANGE
+      case 10:
+        this.textureOnOff(mesh, data, eventId, 'switch-1-on', 'switch-1-off')
+      break
+
+      // SWITCH CARPET 2
+      case 11:
+        this.textureOnOff(mesh, data, eventId, 'carpet-2', 'carpet-2-2')
+      break
+
+      // BoundingBox ON, mesh marad a scene-ben
+      case 12:
+        if (!data[eventId]) data[eventId] = { meshId: mesh.objId, meshName: mesh.name, state: false }
+
+        data[eventId].meshId = mesh.objId
+        data[eventId].meshName = mesh.name
+        data[eventId].state = true
+
+        this.game.setMeshBoundingBoxActive(mesh, true)
+      break
+
+      // BoundingBox OFF, mesh marad a scene-ben
+      case 13:
+        if (!data[eventId]) data[eventId] = { meshId: mesh.objId, meshName: mesh.name, state: false }
+
+        data[eventId].meshId = mesh.objId
+        data[eventId].meshName = mesh.name
+        data[eventId].state = true
+
+        this.game.setMeshBoundingBoxActive(mesh, false)
+      break
+
+      // SWITCH FIREPLACE
+      case 14:
+        this.textureOnOff(mesh, data, eventId, 'fireplace-anim', 'fireplace-anim-2')
+      break
+
+      // SWITCH SHROUD-DIRTY-CUT
+      case 15:
+        this.textureOnOff(mesh, data, eventId, 'shroud-dirty-cut1', 'shroud-dirty-cut2')
+      break
+
+      // FILM SCROLL ANIM
+      case 16:
+        this.textureOnOff(mesh, data, eventId, 'film-scroll1', 'film-scroll-anim1')
+      break
+
+      // RADIO ON / OFF
+      case 20:
+        if (!mesh.radioSwitch) mesh.radioSwitch = data.state;
+
+        if (mesh.radioSwitch == "off") {
+          // OFF->ON
+          this.game.sound.play(25 /* Radio */, { volume: 0.5 }, true, mesh).then(phantom => {
+            if (!phantom) return; // console.log(phantom)
+
+            mesh.playSound = phantom;
+            mesh.playSound.audio = phantom.children[0]
+            mesh.radioSwitch = "on";
+          }).catch(err => console.warn("Sound play error:", err));
+
+        } else if (mesh.radioSwitch == "on") {
+          // ON->OFF
+          if (mesh.playSound) {
+            const phantom = mesh.playSound
+            const audio = phantom.children[0]
+
+            if (audio && audio.isPlaying) audio.stop()
+            if (phantom.parent) phantom.parent.remove(phantom)
+            if (audio) audio.disconnect()
+
+            mesh.playSound = null;
+          }
+          mesh.radioSwitch = "off";
+        }
+      break
+
+      // RADIO PAUSE / RESUME
+      case 21:
+        if (!mesh.radioSwitch) mesh.radioSwitch = data.state ?? "off"
+
+        if (mesh.radioSwitch == "off") {
+          // OFF->ON / RESUME
+          if (mesh.playSound) {
+            const phantom = mesh.playSound
+            const audio = phantom.audio || phantom.children?.[0]
+
+            if (audio && !audio.isPlaying) audio.play(0.05)
+
+            mesh.radioSwitch = "on"
+          } else {
+            this.game.sound.play(25 /* Radio */, { volume: 0.5, loop: true }, true, mesh).then(phantom => {
+              if (!phantom) return
+
+              const audio = phantom.children[0]
+
+              mesh.playSound = phantom
+              mesh.playSound.audio = audio
+              mesh.radioSwitch = "on"
+            }).catch(err => console.warn("Sound play error:", err))
+          }
+
+        } else if (mesh.radioSwitch == "on") {
+          // ON->OFF / PAUSE
+          if (mesh.playSound) {
+            const phantom = mesh.playSound
+            const audio = phantom.audio || phantom.children?.[0]
+
+            if (audio && audio.isPlaying) audio.pause()
+          }
+
+          mesh.radioSwitch = "off"
+        }
+      break
+
+      // SWITCH GIRL PICTURE CHANGE 1
+      case 23:
+        this.textureOnOff(mesh, data, eventId, 'ghost2-picture-on', 'ghost2-picture-off')
+      break
+
+      // SWITCH DEEP TEXTURE
+      case 24:
+        this.textureOnOff(mesh, data, eventId, 'wall-deep-point', 'wall-deep-draw')
+      break
+
+      // STOP/START ANIMATED TEXTURE
+      case 40:
+        mesh.texture.playingState = !mesh.texture.playingState
+        // SAVE LOADING FILES
+        this.game.config['animationtextures'][mesh.texture.name].playingState = mesh.texture.playingState
+
+        if (mesh.texture.playingState) {
+          if (!mesh.texture.interval) {
+            // REPLAY
+            this.game.loader.startTextureMoveing(mesh.texture)
+          }
+        } else {
+          // STOP
+          clearInterval(mesh.texture.interval)
+          mesh.texture.interval = null
+        }
+      break
+
+      // PLAYER DEMAGE (Trap)
+      case 50:
+        if (typeof mesh.waitTimer !== 'number') mesh.waitTimer = 0
+        mesh.waitTimer += deltaTime
+
+        if (mesh.waitTimer >= 250) {
+          mesh.waitTimer = 0
+          this.game.modifyPlayerEnergy(20)
+        }
+      break
+
+      // DELETE MESH OF SCREEN
+      case 60:
+        this.meshDeleteState(mesh, data, eventId)
+        // let selectedMapDataStructure = this.game.findMeshById(this.game.map.structure, mesh.objId)
+        // if (selectedMapDataStructure) selectedMapDataStructure.active = 0;
+      break
+
+      // Mesh visible ON
+      case 65:
+        this.meshVisibleState(mesh, data, eventId, true)
+      break
+
+      // Mesh visible OFF
+      case 66:
+        this.meshVisibleState(mesh, data, eventId, false)
+      break
+
+      // Add Cigarette in heand
+      case 67: {
+        if (!data[eventId]) data[eventId] = { state: false }
+        if (data[eventId].state) break;
+
+        setTimeout(()=> {
+          data[eventId].state = true
+          this.game.playerMouse.cigarette = true
+
+          $("#weapon3-selector").show()
+
+          this.game.playerMouse.selectedObject = null
+          $("#cursor-text-box").hide().html('')
+
+          $(document).trigger($.Event('keydown', { key: '3', which: 51, keyCode: 51 }))
+        }, 800)
+      }
+      break
+
+      // Teleport to the cell
+      case 68: {
+          if (this.game.autoMovePlayerData.teleportActive) break
+          setTimeout(() => {
+            this.game.move.active = false
+            this.game.move.speed = 0
+            this.game.move.push = false
+
+            if (this.game.keysPressed) this.game.keysPressed.clear()
+
+            this.game.autoMovePlayerData.teleportActive = true
+
+            this.startHandSwitch(0, 'y-bottom')
+          }, 1200);
+      }
+      break
+
+      // Finish game
+      case 80:
+        if (document.pointerLockElement == this.game.canvas) document.exitPointerLock()
+
+        if (this.game.autoMovePlayerData.mode != 'finish-center' && !this.game.finishGameInfoText) {
+          this.game.autoMovePlayerData = {
+            ...this.game.autoMovePlayerData,
+            mode: 'finish-center'
+          }
+        }
+      break
+
+      // Pick up lamp
+      case 100:
+        this.game.playerMouse.lamp = true
+        $("#weapon1-selector").show()
+        this.game.sound.play(15 /* fire1 */, null, true, mesh)
+        $(document).trigger($.Event('keydown', { key: '1', which: 49, keyCode: 49 }))
+      break
+
+      // Pick up knife
+      case 101:
+        this.game.playerMouse.knife = true
+        $("#weapon2-selector").show()
+        // this.game.sound.play(210 /* knife1 */, null, true, mesh)
+        $(document).trigger($.Event('keydown', { key: '2', which: 50, keyCode: 50 }))
+      break
+
+      // Pick up cigatette
+      case 102:
+
+        setTimeout(() => {
+          this.game.playerMouse.cigarette = true
+          $("#weapon3-selector").show()
+          $(document).trigger($.Event('keydown', { key: '3', which: 51, keyCode: 51 }))
+        }, 1000)
+
+      break
+    }
+  }
+
+  // BEING FX
+  beingFx(deltaTime, eventId, being, data) {
+    switch(data.id) {
+      // Active Being OFF / ON
+      case 0:
+        if (!data[eventId]) data[eventId] = { active: being.active };
+
+        being.active = !being.active
+
+        data[eventId].active = being.active
+        this.game.beingActiveOptions(being, being.active)
+      break
+
+      // Active Being ON
+      case 1:
+        if (!data[eventId]) data[eventId] = { active: being.active };
+
+        being.active = true
+
+        data[eventId].active = being.active
+        this.game.beingActiveOptions(being, true)
+      break
+
+      // Active Being OFF
+      case 2:
+        if (!data[eventId]) data[eventId] = { active: being.active };
+
+        being.active = false
+
+        data[eventId].active = being.active
+        this.game.beingActiveOptions(being, false)
+      break
+
+      // AUTO: TALISMAN GHOST ON / OFF
+      case 10:
+        if (!this.game.playerObjects.includes(14)) {
+          if (!data[eventId]) {
+            data[eventId] = []
+            data[eventId] = {
+              state: true,
+              beingDeleted: false,
+              position: being.position.clone(),
+            }
+          }
+
+          if (data[eventId].state) {
+            this.game.sound.play(22 /* magic2 */, { volume: 0.6, loop: false })
+            this.game.sound.play(107 /* talisman-ghost-getout */, { volume: 0.3, loop: false })
+
+            being.active = true
+            being.visible = true
+            data[eventId].state = false
+
+            const light60 = this.game.loadedLights[60]?.[1]
+            if (light60) {
+              light60.visible = true
+              light60.intensity = 0.7
+              light60.distance = 8
+              light60.decay = 2
+            }
+          }
+
+          // OFF ACTION
+          clearTimeout(data[eventId].setTimeout)
+          data[eventId].setTimeout = setTimeout(() => {
+            being.active = false
+            being.visible = false
+            being.position.copy(data[eventId].position)
+            data[eventId].state = true
+            this.game.sound.play(22 /* magic2 */, { volume: 0.2, loop: false })
+
+            const light60 = this.game.loadedLights[60]?.[1]
+            if (light60) {
+              light60.visible = true
+              light60.intensity = 0
+              light60.distance = 0
+              light60.decay = 0
+            }
+          }, 200);
+        } else {
+          // HAVE TALISMAN DELETE BEING
+          if (data[eventId] && !data[eventId].beingDeleted) {
+            this.removeBeing(being)
+            data[eventId].beingDeleted = true
+          }
+        }
+      break
+
+      // AUTO: FLY-CLOUDS
+      case 11:
+
+        if (!data[eventId]) {
+          data[eventId] = {
+            state: true,
+            beingDeleted: false,
+            beingId: being.beingId ?? null,
+            beingName: being.name ?? null,
+            beingFilename: being.filename ?? null,
+          }
+        }
+
+        if (data[eventId].beingDeleted) {
+          this.game.stopBeingSound(being)
+          this.removeBeing(being)
+          return
+        }
+
+        if (!this.game.playerMouse.cigarette || Number(this.game.playerMouse.selectedHeand) != 3)
+        {
+          if (typeof being.waitTimer !== 'number') being.waitTimer = 0
+          being.waitTimer += deltaTime
+
+          if (being.waitTimer >= 250) {
+            being.waitTimer = 0
+            this.game.modifyPlayerEnergy(5)
+          }
+          return
+        }
+        if (!data[eventId].state) return
+
+        this.game.sound.play(30 /* fly-clouds2 */, { volume: 1, loop: false })
+
+        data[eventId].state = false
+        data[eventId].beingDeleted = true
+        data[eventId].active = false
+        data[eventId].visible = false
+
+        const mapBeing = this.game.map?.beings?.find(row => Number(row.id) == Number(being.beingId))
+
+        if (mapBeing) {
+          mapBeing.active = "0"
+          mapBeing.visible = false
+          mapBeing.deleted = true
+        }
+
+        this.game.stopBeingSound(being)
+        this.removeBeing(being)
+      break
+    }
+  }
+
+  textureOnOff(mesh, data, eventId, texture_on, texture_off) {
+    if (!data[eventId]) {
+      data[eventId] = {
+        state: texture_on,
+        texture_on: texture_on,
+        texture_off: texture_off,
+      }
+    }
+
+    data[eventId].state = data[eventId].state == data[eventId].texture_on
+      ? data[eventId].texture_off
+      : data[eventId].texture_on
+
+    this.refreshPicture(mesh, data[eventId])
+    // console.log(data[eventId].state)
+  }
+
+  meshVisibleState(mesh, data, eventId, visible) {
+    if (!data[eventId]) {
+      data[eventId] = {
+        meshId: mesh.objId,
+        meshName: mesh.name,
+        visible: mesh.visible
+      }
+    }
+
+    data[eventId].meshId = mesh.objId
+    data[eventId].meshName = mesh.name
+    data[eventId].visible = visible
+
+    mesh.visible = visible
+  }
+
+  meshDeleteState(mesh, data, eventId) {
+    if (!data[eventId]) {
+      data[eventId] = {
+        meshId: mesh.objId,
+        meshName: mesh.name,
+        deleted: false
+      }
+    }
+
+    data[eventId].meshId = mesh.objId
+    data[eventId].meshName = mesh.name
+    data[eventId].deleted = true
+
+    this.game.removeObjectOfMap(this.game.scene, mesh)
+  }
+
+  refreshPicture(mesh, data) {
+    const texture = this.game.loadedTextures[data.state] ?? this.game.loadedTextures['notexture']
+
+    mesh.traverse(obj => {
+      if (!obj.isMesh || !obj.material) return;
+
+      const materials = Array.isArray(obj.material) ? obj.material : [obj.material]
+
+      for (const material of materials) {
+        if (!material.map) continue
+
+        material.map = texture
+        material.needsUpdate = true
+      }
+    })
+  }
+
+  stepOpenFx(data, mesh) {
+    const nextValue = Math.max(data.min, Math.min(data.max, data.value + data.valueAdd))
+    const nextRotation = data.addedStep * nextValue
+    const oldRotation = mesh.container.rotation[data.axis]
+
+    mesh.container.rotation[data.axis] = nextRotation
+    mesh.container.updateMatrixWorld(true)
+
+    const testBox = new THREE.Box3().setFromObject(mesh.container)
+    const playerBox = new THREE.Box3().setFromCenterAndSize(this.game.player.position.clone(), this.game.playerBoundingBox)
+
+    if (testBox.intersectsBox(playerBox)) {
+      mesh.container.rotation[data.axis] = oldRotation
+      mesh.container.updateMatrixWorld(true)
+      return false;
+    }
+
+    data.value = nextValue
+
+    this.game.refreshBoundingBoxOfMapContainer(mesh)
+
+    if (data.value >= data.max || data.value <= data.min) {
+      data.state = !data.state
+      data.openFxMoving = false
+      data.openFxElapsed = 0
+      data.addedValue = null
+      data.valueAdd = null
+      return true;
+    }
+
+    return false;
+  }
+
+  updateOpenFx(deltaTime) {
+    if (!this.openFxItems.length) return
+
+    for (let i = this.openFxItems.length - 1; i >= 0; i--) {
+      const item = this.openFxItems[i]
+      const data = item?.data
+      const mesh = item?.mesh
+
+      if (!data?.openFxMoving || !mesh?.container || !mesh.container.parent) {
+        this.openFxItems.splice(i, 1)
+        continue
+      }
+
+      const waiting = Math.max(1, Number(data.waiting) || 1)
+      data.openFxElapsed = (data.openFxElapsed ?? 0) + deltaTime
+
+      if (data.openFxElapsed < waiting) continue
+
+      const stepCount = Math.floor(data.openFxElapsed / waiting)
+      data.openFxElapsed = data.openFxElapsed % waiting
+
+      for (let step = 0; step < stepCount; step++) {
+        const stopped = this.stepOpenFx(data, mesh)
+
+        if (stopped || !data.openFxMoving) {
+          this.openFxItems.splice(i, 1)
+          break
+        }
+      }
+    }
+  }
+
+  addOpenFxItem(data, mesh) {
+    const found = this.openFxItems.some(item => item.data == data)
+    if (!found) this.openFxItems.push({ data, mesh })
+  }
+
+  openFx(deltaTime, data, mesh) {
+    if (!mesh.container) this.refreshOpenFxState(deltaTime, data, mesh)
+
+    data.value = data.value ?? data.min ?? 0
+
+    if (data.openFxMoving) data.state = !data.state
+
+    data.addedValue = data.state ? -data.addedStep : data.addedStep
+    data.valueAdd = data.state ? -1 : 1
+    data.openFxMoving = true
+    data.openFxElapsed = data.openFxElapsed ?? 0
+
+    this.addOpenFxItem(data, mesh)
+  }
+
+  refreshOpenFxState(deltaTime, data, mesh) {
+    if (deltaTime == null) {
+      data.openFxMoving = false
+      data.openFxElapsed = 0
+      data.valueAdd = null
+      data.addedValue = null
+    }
+
+    if (!mesh.containerOffset) {
+      this.game.removeBoundingBoxOfMap(mesh)
+
+      const box = new THREE.Box3().setFromObject(mesh)
+      const offset = new THREE.Vector3(box[data.offsetTypeX].x, box[data.offsetTypeY].y, box[data.offsetTypeZ].z)
+
+      mesh.containerOffset = offset.clone()
+      mesh.position.sub(offset)
+
+      const container = new THREE.Group()
+      container.position.copy(mesh.containerOffset)
+      mesh.container = container
+
+      data.value = data.value ?? data.min ?? 0
+      container.rotation[data.axis] = data.addedStep * data.value
+
+      container.add(mesh)
+      this.game.scene.add(container)
+
+      this.game.refreshBoundingBoxOfMapContainer(mesh)
+
+      // DOORS HELPER
+      if (false) {
+        const helper = new THREE.Box3Helper(
+          new THREE.Box3().setFromObject(container),
+          new THREE.Color('#ffff00')
+        )
+        this.game.scene.add(helper)
+      }
+    }
+    return mesh
+  }
+
+  isOneShotClickDone(action) {
+    const oneShotClickActions = this.game.config.oneShotClickActions ?? []
+    return oneShotClickActions.includes(Number(action?.id)) && action?.oneShotClickDone == true
+  }
+}
